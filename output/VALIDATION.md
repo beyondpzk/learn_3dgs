@@ -2,7 +2,7 @@
 
 - 最终书稿：`pdf/3dgs-foundations.pdf`，28 页。
 - 10 章 + 符号与答案附录，11 条参考文献，10 个原创图文件（其中一个用于封面）。
-- XeLaTeX / BibTeX 构建完成；最终日志没有未解析引用、缺失字形或 overfull 警告。
+- 单文件 main.tex 经三次 XeLaTeX 构建完成（无需 BibTeX）；最终日志没有未解析引用、缺失字形或 overfull 警告。
 - 全部 28 页已渲染并通过缩略总览检查；另检查了封面和包含投影图、矩阵公式的完整页面。
 - PDF 文本提取未出现 U+FFFD 替代字符。
 - CPU 数值验证全部通过，结果见 `lab_results.json`：协方差与深度缩放、透明合成与背景、权重和、中心梯度有限差分、二维中心拟合。
@@ -10,3 +10,5 @@
 - 本次未开展真实数据集训练，也未测量官方 CUDA 实现性能。
 
 可使用 `python scripts/inspect_pdf.py` 重新生成逐页 PNG 与联系表（需安装 requirements）。QA 中间图不会纳入 Git。
+
+- 单文件整理：正文、附录及 11 条参考文献已内联到 main.tex；删除分章 .tex 和 references.bib。28 页渲染像素与整理前逐页完全一致。

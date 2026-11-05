@@ -1,10 +1,10 @@
 # 从零理解 3D Gaussian Splatting
 
-面向初学者的中文 LaTeX book，重点讲清经典 2023 年 3DGS 的表示、投影、合成与优化。这里已经初始化本地 Git 仓库；未创建远程仓库。
+面向初学者的中文 LaTeX book，全部书稿集中在一个 `main.tex` 中（插图为独立 PDF 资源），重点讲清经典 2023 年 3DGS 的表示、投影、合成与优化。这里已经初始化本地 Git 仓库；未创建远程仓库。
 
 - **直接阅读**：[编译好的 PDF](output/pdf/3dgs-foundations.pdf)
 - **书稿入口**：[main.tex](main.tex)
-- **文献库**：[references.bib](references.bib)
+- **参考文献**：直接写在 `main.tex` 末尾的 `thebibliography` 环境中。
 - **数值实验**：[scripts/lab.py](scripts/lab.py)
 
 ## 章节
@@ -26,13 +26,13 @@
 
 仓库中已有的插图 PDF 可以直接用于 LaTeX 编译；仅修改正文不必安装 Python 依赖。
 
-需要 `xelatex`、`bibtex` 和 TeX 包 `ctex`、`xeCJK`、`amsmath`、`amssymb`、`geometry`、`graphicx`、`booktabs`、`hyperref`、`fancyhdr`、`listings`。macOS 使用系统 Songti SC / Heiti SC；其他平台使用 Fandol 字体。TeX Live 用户可按缺失情况安装对应包；完整 MacTeX 通常已具备大部分依赖。
+需要 `xelatex` 和 TeX 包 `ctex`、`xeCJK`、`amsmath`、`amssymb`、`geometry`、`graphicx`、`booktabs`、`hyperref`、`fancyhdr`、`listings`。macOS 使用系统 Songti SC / Heiti SC；其他平台使用 Fandol 字体。TeX Live 用户可按缺失情况安装对应包；完整 MacTeX 通常已具备大部分依赖。
 
 ```bash
 bash scripts/build.sh
 ```
 
-构建执行 XeLaTeX → BibTeX → XeLaTeX → XeLaTeX，输出到 `output/pdf/3dgs-foundations.pdf`。中间日志保存在 `output/`，最终 LaTeX 日志为 `main.log`。
+构建连续执行三次 XeLaTeX，以解析目录和交叉引用，输出到 `output/pdf/3dgs-foundations.pdf`。中间日志保存在 `output/`，最终 LaTeX 日志为 `main.log`。
 
 重新生成所有插图和运行实验：
 
@@ -61,4 +61,4 @@ bash scripts/build.sh
 
 ## 继续扩写
 
-在 `chapters/` 中编辑或新增章节，并在 `main.tex` 添加 `\include`；参考文献写入 `references.bib`，正文使用 `\cite{key}`。新插图放入 `figures/`，绘制逻辑统一保存在 `scripts/make_figures.py`。建议每个新主题都包含直觉、推导、例子、边界条件、实验和参考文献。
+所有章节、附录和参考文献均直接写在唯一的 LaTeX 源文件 `main.tex` 中。新增章节使用 `\chapter`，新增文献在文末使用 `\bibitem{key}`，正文使用 `\cite{key}`。新插图放入 `figures/`，绘制逻辑统一保存在 `scripts/make_figures.py`。建议每个新主题都包含直觉、推导、例子、边界条件、实验和参考文献。
