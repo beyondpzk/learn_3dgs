@@ -1,0 +1,30 @@
+{
+  "screen_covariance": [
+    [
+      64.0,
+      0.0
+    ],
+    [
+      0.0,
+      16.0
+    ]
+  ],
+  "red_front": [
+    0.6,
+    0.0,
+    0.2
+  ],
+  "blue_front": [
+    0.3,
+    0.0,
+    0.5
+  ],
+  "gradient_absolute_error": 6.02735639176899e-11,
+  "fit_initial_loss": 0.07285649628202684,
+  "fit_final_loss": 4.9247618291986216e-33,
+  "fitted_center": [
+    0.4999999999999999,
+    0.2999999999999999
+  ],
+  "checks": "passed"
+}

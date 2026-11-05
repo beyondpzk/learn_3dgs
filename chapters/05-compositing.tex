@@ -1,0 +1,35 @@
+\chapter{从椭圆到像素：透明度与遮挡}
+\section{先算一个高斯在像素处的影响}
+对像素中心 $\mathbf p=(u,v)^{\mathsf T}$，二维高斯权重为
+\begin{equation}
+g_i(\mathbf p)=\exp\left[-\frac12(\mathbf p-\boldsymbol\mu_i)^{\mathsf T}
+\widetilde\Sigma_i^{-1}(\mathbf p-\boldsymbol\mu_i)\right].
+\end{equation}
+令高斯的不透明度参数为 $o_i\in(0,1)$，则其在该像素的有效 alpha 为
+\begin{equation}\alpha_i(\mathbf p)=o_i g_i(\mathbf p).\label{eq:alpha}\end{equation}
+所以，不透明度是整个高斯的参数，而 alpha 随像素位置变化。即使 $o_i=0.9$，离中心很远的像素也可能只有很小的 alpha。参考代码中还存在截断、上限和跳过小贡献等保护；这里先用清晰的连续公式。
+\section{前面的高斯先挡住一部分光}
+假设影响一个像素的高斯已经按由近到远排序。定义到达第 $i$ 个高斯之前的透射率
+\begin{equation}T_i=\prod_{j<i}(1-\alpha_j),\qquad T_1=1.\end{equation}
+第 $i$ 个高斯的颜色权重是 $w_i=T_i\alpha_i$。包含背景色 $\mathbf c_{bg}$ 后，像素颜色为
+\begin{equation}
+\mathbf C=\sum_{i=1}^{N}T_i\alpha_i\mathbf c_i+T_{N+1}\mathbf c_{bg},
+\quad T_{N+1}=\prod_{j=1}^{N}(1-\alpha_j).\label{eq:composite}
+\end{equation}
+$\mathbf c_i\in\R^3$ 表示 RGB。所有权重与背景残余相加为 1，因为 $T_i\alpha_i=T_i-T_{i+1}$，求和后中间项相消。这是检查渲染公式是否漏掉背景的一种好办法。
+\section{两个高斯就能看懂顺序的重要性}
+前面是红色 $\mathbf c_1=(1,0,0)$，$\alpha_1=0.6$；后面是蓝色 $\mathbf c_2=(0,0,1)$，$\alpha_2=0.5$。在黑背景上：
+\begin{equation}\mathbf C=0.6(1,0,0)+0.4\times0.5(0,0,1)=(0.6,0,0.2).\end{equation}
+余下 $0.4\times0.5=0.2$ 的权重给了黑背景。交换顺序得到 $(0.3,0,0.5)$。覆盖率同为 0.8，但颜色不同。这说明透明度合成不具有交换性，不能先把高斯颜色简单相加、最后再归一化。
+\fig{compositing}{两个部分重叠的二维高斯。左图为红色在前，中图为蓝色在前；右图展示同一像素的贡献账本（固定 alpha 为 0.6 与 0.5），说明顺序如何改变颜色权重。背景为黑色。}
+\section{为什么可以提前终止}
+逐个处理时，可以使用递推 $\mathbf C\leftarrow\mathbf C+T\alpha_i\mathbf c_i$、$T\leftarrow T(1-\alpha_i)$。如果 $T$ 已经非常小，后面高斯对最终颜色的影响通常很小，于是可以停止计算。对于每个通道都在 $[0,1]$ 的颜色，忽略剩余部分的绝对误差有与剩余 $T$ 相关的上界。但球谐产生的颜色未必严格限制在这个区间，所以这不是所有代码路径上的无条件误差保证。
+\section{与体渲染公式的联系和区别}
+NeRF 常把连续密度 $\sigma$ 沿射线离散化，每段长度为 $\delta_i$，并令
+\begin{equation}\alpha_i=1-\exp(-\sigma_i\delta_i).\end{equation}
+得到同样结构的透射率加权和。这个联系有助于理解遮挡\cite{mildenhall2020nerf,porter1984}。但经典 3DGS 的屏幕 alpha 由投影核与不透明度直接构造，并不是对任意三维高斯密度进行精确射线积分所得的通用结果。不能把两种方法中同名的 alpha 当成相同物理参数。
+
+原始 3DGS 使用基于高斯中心深度的排序，避免每个像素都重新对所有椭球精确求交排序。高斯彼此穿插或在视角变化中交换深度时，这种近似可能带来可见性不连续。后续方法会进一步研究一致排序与视角变化伪影。
+\takeaway{像素颜色是“前面还剩多少透射率”与“当前 alpha”的乘积加权和。核值、不透明度、alpha、透射率是四个不同概念。}
+\par\medskip\noindent\textbf{自测}\quad
+把例子的背景改为白色，红在前时最终 RGB 是什么？若最前面的 alpha 恰为 1，后面的颜色还起作用吗？

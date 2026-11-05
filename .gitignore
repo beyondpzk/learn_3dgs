@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.DS_Store
+*.aux
+*.log
+*.toc
+*.lof
+*.lot
+*.out
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+/main.pdf
+/output/qa/

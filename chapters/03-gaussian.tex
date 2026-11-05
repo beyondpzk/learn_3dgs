@@ -1,0 +1,35 @@
+\chapter{高斯：从一维钟形曲线到三维椭球}
+\section{均值和尺度先从一维理解}
+一维高斯核可以写成
+\begin{equation}g(x)=\exp\left[-\frac{(x-\mu)^2}{2s^2}\right],\quad s>0.\end{equation}
+$\mu$ 平移曲线，$s$ 控制宽度。在 $x=\mu$ 时 $g=1$；在距离中心 $s$ 的位置，$g=e^{-1/2}\approx0.607$；距离 $2s$ 时为 $e^{-2}\approx0.135$。高斯没有有限的支持范围：再远也不是严格零，只是迅速变小。
+
+概率密度还需要乘归一化常数 $1/(\sqrt{2\pi}s)$，使积分为 1。经典 3DGS 的高斯核不使用这个概率归一化因子，而用独立的可学习不透明度调节贡献。因此，放大一个高斯时，不能直接用“总概率质量守恒”解释其亮度变化。
+\fig{gaussian}{左：一维非归一化高斯核，改变宽度不改变中心峰值。中与右：二维协方差控制等值线的大小、长宽比与旋转；虚线表示主轴。图中等值线不是硬边界。}
+\section{向量、协方差和马氏距离}
+三维高斯的中心为 $\boldsymbol\mu\in\R^3$，协方差为对称正定矩阵 $\Sigma\in\R^{3\times3}$：
+\begin{equation}
+G(\mathbf x)=\exp\left[-\frac12(\mathbf x-\boldsymbol\mu)^{\mathsf T}\Sigma^{-1}(\mathbf x-\boldsymbol\mu)\right].\label{eq:gauss}
+\end{equation}
+指数中的二次型称为平方马氏距离。它先根据高斯的方向与尺度衡量距离，再决定衰减。沿长轴走同样的欧氏距离，函数值下降得更慢；沿短轴下降得更快。
+
+若 $\Sigma=\operatorname{diag}(s_x^2,s_y^2,s_z^2)$，二次型为
+\begin{equation}
+\frac{(x-\mu_x)^2}{s_x^2}+\frac{(y-\mu_y)^2}{s_y^2}+\frac{(z-\mu_z)^2}{s_z^2}.
+\end{equation}
+这解释了为什么写的是尺度的平方：协方差的量纲是长度平方，而 $s_x$ 的量纲是长度。$s_x=s_y=s_z$ 是各向同性，不相等是各向异性。非零非对角项描述坐标之间的相关性，在几何图像中体现为椭球主轴相对坐标轴旋转。
+\section{特征分解把矩阵变成几何}
+对称正定矩阵可以写成 $\Sigma=Q\Lambda Q^{\mathsf T}$，其中 $Q$ 的列向量是互相垂直的主轴方向，$\Lambda=\operatorname{diag}(\lambda_1,\lambda_2,\lambda_3)$，且所有 $\lambda_i>0$。满足
+\begin{equation}(\mathbf x-\boldsymbol\mu)^{\mathsf T}\Sigma^{-1}(\mathbf x-\boldsymbol\mu)=r^2\end{equation}
+的等值面是半轴长度为 $r\sqrt{\lambda_i}$ 的椭球。把它画成 $r=1$ 的椭球，并不意味着高斯全部位于里面；尤其不要把一维“一个标准差内约 68\%”直接套到三维椭球上。
+\section{为什么不用六个任意数字直接优化协方差}
+对称矩阵只有六个独立元素，但随意更新这六个元素，可能得到负特征值；那样高斯就不能正确衰减了。3DGS 用旋转和正尺度构造协方差：
+\begin{equation}\Sigma=R_gSS^{\mathsf T}R_g^{\mathsf T},\qquad S=\operatorname{diag}(s_x,s_y,s_z).\label{eq:covparam}\end{equation}
+下标 $g$ 提醒我们，这是高斯自身的旋转，不是相机外参。常见参数化是 $s_i=\exp(\ell_i)$，优化不受约束的 $\ell_i$。旋转用四元数 $q\in\R^4$ 表示，使用前归一化后转换为旋转矩阵。四元数 $q$ 和 $-q$ 表示相同旋转，四个参数也不代表四个旋转自由度。
+
+对非零向量 $\mathbf v$，有 $\mathbf v^{\mathsf T}\Sigma\mathbf v=\|S^{\mathsf T}R_g^{\mathsf T}\mathbf v\|^2>0$，因此正尺度构造保证正定性。实际浮点运算仍要避免尺度过小、下溢或极端条件数。
+\section{单个高斯的参数账本}
+一个采用最高三阶球谐的高斯通常存储：位置 3 个、对数尺度 3 个、四元数 4 个、不透明度参数 1 个，以及每个 RGB 通道 16 个球谐系数，共 $3+3+4+1+48=59$ 个标量。若均使用 FP32，仅这些参数约占 236 字节；100 万个约为 236 MB（十进制），不含梯度、优化器状态、临时排序缓冲区等。
+\takeaway{协方差是形状与方向；不透明度是贡献强度；二者不能混为一谈。椭球只是理解高斯核的一种几何画法。}
+\par\medskip\noindent\textbf{自测}\quad
+$\Sigma=\operatorname{diag}(4,1,0.25)$ 的一个单位马氏距离等值面的半轴是多少？沿第一轴离中心 2 个单位时，高斯值是多少？

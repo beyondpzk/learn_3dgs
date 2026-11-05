@@ -1,0 +1,39 @@
+\chapter{照片怎样从三维空间产生}
+\section{先统一坐标约定}
+本书采用列向量，世界坐标到相机坐标写成
+\begin{equation}\mathbf x_c=R_{cw}\mathbf x_w+t_{cw}.\label{eq:extrinsic}\end{equation}
+$R_{cw}\in\R^{3\times3}$ 是旋转矩阵，$t_{cw}\in\R^3$ 是平移。下标 $cw$ 表示从 world 到 camera。世界中的相机中心是 $\mathbf C_w=-R_{cw}^{\mathsf T}t_{cw}$。因此，外参里的 $t_{cw}$ 一般不是相机在世界坐标中的位置。
+
+本书的针孔模型采用相机前方 $Z>0$，图像 $u$ 向右、$v$ 向下。真实图形 API 的轴方向、矩阵乘法方向可能不同；复制公式前必须核对约定。齐次矩阵只是将旋转和平移合在一起：
+\begin{equation}
+\begin{bmatrix}\mathbf x_c\\1\end{bmatrix}=
+\begin{bmatrix}R_{cw}&t_{cw}\\0&1\end{bmatrix}
+\begin{bmatrix}\mathbf x_w\\1\end{bmatrix}.
+\end{equation}
+\section{针孔投影：为什么近大远小}
+对相机坐标中的点 $(X,Y,Z)$，无畸变针孔模型为
+\begin{equation}
+u=f_xX/Z+c_x,\qquad v=f_yY/Z+c_y.\label{eq:pinhole}
+\end{equation}
+$f_x,f_y$ 是以像素为单位的焦距，$(c_x,c_y)$ 是主点。$X/Z$ 来自相似三角形：物体离相机越远，同样的横向位移产生的像素变化越小。内参矩阵写成
+\begin{equation}K=\begin{bmatrix}f_x&0&c_x\\0&f_y&c_y\\0&0&1\end{bmatrix},\qquad
+Z\begin{bmatrix}u\\v\\1\end{bmatrix}=K\begin{bmatrix}X\\Y\\Z\end{bmatrix}.
+\end{equation}
+这里假定零 skew 且图像已去畸变。广角、鱼眼或滚动快门数据不能不加处理地套用这一模型。
+\fig{camera}{针孔投影的横截面。采用位于相机前方的虚拟成像平面以避免倒像；同一条射线上的点有相同投影。右图显示固定横向位置的点随着深度增加向主点靠近。}
+\section{一个能手算的例子}
+取 $f_x=f_y=800$，主点 $(320,240)$，某点在相机坐标中为 $(0.2,0.1,2)$ 米。则 $u=400,v=280$ 像素。如果只把深度改为 4 米，得到 $(360,260)$，相对主点的位移正好减半。注意不是像素坐标整体减半，因为主点仍然在 $(320,240)$。
+
+如果图像缩小为原来的一半，在忽略像素中心约定细节的连续坐标模型下，$f_x,f_y,c_x,c_y$ 都应乘以 $1/2$。只缩图片、不改内参，是非常常见的投影错误。
+\section{相机参数从哪里来}
+Structure from Motion（SfM，运动恢复结构）通过跨照片的特征对应，同时估计相机运动和稀疏三维点。可将其想成：寻找能让同一个三维点在多张图中对齐其观测位置的相机与点坐标。束调整（bundle adjustment）优化重投影误差：
+\begin{equation}
+\min_{\{R_k,t_k,\mathbf X_j\}}\sum_{(k,j)\in\mathcal O}
+\left\|\pi(K_k,R_k\mathbf X_j+t_k)-\mathbf p_{kj}\right\|^2.
+\end{equation}
+$\mathcal O$ 是已建立对应的观测集合，$\pi$ 包含透视除法。真实系统还使用鲁棒损失等机制。COLMAP\cite{schonberger2016}是常用的 SfM/MVS 工具；SfM 给出的稀疏点云与相机可用来初始化 3DGS。一般的单目 SfM 存在全局尺度不确定性：没有额外尺度参照时，数值单位未必是米。
+
+纹理很少、镜面、重复纹理、运动模糊和视角重叠不足，都可能导致匹配或位姿失败。若相机已经错了，训练高斯可能只是用模糊或异常几何去补偿。先检查相机分布与稀疏点云，常常比盲目增加训练迭代更有效。
+\takeaway{相机是连接三维参数和二维监督的桥梁。始终区分世界坐标、相机坐标、归一化成像坐标与像素坐标。}
+\par\medskip\noindent\textbf{自测}\quad
+若 $R_{cw}=I,t_{cw}=(0,0,-3)^{\mathsf T}$，相机中心在哪里？上面的点深度变为 1 米时投影是什么？

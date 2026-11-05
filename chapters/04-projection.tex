@@ -1,0 +1,50 @@
+\chapter{三维高斯怎样变成屏幕上的椭圆}
+\section{第一步：把高斯搬到相机坐标系}
+仿射变换 $\mathbf y=A\mathbf x+\mathbf b$ 对高斯有一个非常方便的性质：均值变为 $A\boldsymbol\mu+\mathbf b$，协方差变为 $A\Sigma A^{\mathsf T}$。这是精确的，不是近似。因此世界到相机的转换为
+\begin{equation}
+\boldsymbol\mu_c=R_{cw}\boldsymbol\mu_w+t_{cw},\qquad
+\Sigma_c=R_{cw}\Sigma_wR_{cw}^{\mathsf T}.
+\end{equation}
+平移只改变中心，不改变形状；旋转同时改变中心坐标与椭球方向。协方差公式只出现旋转的 $3\times3$ 部分，不能把一个 $4\times4$ 齐次矩阵直接乘到 $3\times3$ 协方差上。
+\section{第二步：透视投影不是线性变换}
+投影 $\pi(X,Y,Z)=(f_xX/Z+c_x,f_yY/Z+c_y)$ 含有除以 $Z$，因此不是仿射变换。一个三维高斯经过完整透视映射后，一般\textbf{并不严格是二维高斯}。经典 3DGS 沿用 EWA splatting\cite{zwicker2002}的局部仿射思想，在高斯中心处一阶展开：
+\begin{equation}
+\pi(\mathbf x_c)\approx\pi(\boldsymbol\mu_c)+J(\mathbf x_c-\boldsymbol\mu_c),
+\end{equation}
+其中 $J\in\R^{2\times3}$ 是投影的雅可比矩阵。
+\section{逐项推导雅可比}
+令中心为 $(X,Y,Z)$。由于 $u=f_xX/Z+c_x$，有 $\partial u/\partial X=f_x/Z$、$\partial u/\partial Y=0$、$\partial u/\partial Z=-f_xX/Z^2$。同理得到
+\begin{equation}
+J=\begin{bmatrix}
+f_x/Z&0&-f_xX/Z^2\\
+0&f_y/Z&-f_yY/Z^2
+\end{bmatrix}.\label{eq:jacobian}
+\end{equation}
+前两项是横向位移的缩放率；第三列说明深度变化也会引起像素移动，除非中心位于光轴上。忽略第三列，可能低估离轴高斯的屏幕形状变化。
+
+套用仿射协方差变换，得到二维中心与协方差：
+\begin{equation}
+\boldsymbol\mu_{2D}=\pi(\boldsymbol\mu_c),\qquad
+\Sigma_{2D}=J\Sigma_cJ^{\mathsf T}.\label{eq:projectcov}
+\end{equation}
+检查维度：$(2\times3)(3\times3)(3\times2)=2\times2$。如果三维单位是米，$J$ 的单位是像素/米，结果就是像素平方。
+\fig{projection}{局部线性投影与透视样本的比较。点来自同一三维高斯的随机采样，蓝色椭圆由雅可比预测。小尺度时吻合较好；深度方向跨度增大时，真实投影呈现非对称尾部。两幅图使用同一坐标范围便于比较。}
+\section{一个完整的数值例子}
+取相机系中心 $(0,0,2)$ 米，$f_x=f_y=800$，主点 $(320,240)$，三维标准差 $(0.02,0.01,0.03)$ 米且无旋转。此时
+三维协方差为 $\Sigma_c=\operatorname{diag}(0.0004,0.0001,0.0009)$，于是
+\begin{equation}
+J=\begin{bmatrix}400&0&0\\0&400&0\end{bmatrix},\qquad
+\Sigma_{2D}=\begin{bmatrix}64&0\\0&16\end{bmatrix}.
+\end{equation}
+投影中心是 $(320,240)$，屏幕主轴标准差为 8 和 4 像素。在距中心水平方向 8 像素处，核值为 $e^{-1/2}$。如果深度变成 4 米，屏幕标准差变成 4 和 2 像素。
+
+注意这个位于光轴上的一阶模型中，深度方差没有进入二维结果；这不是说真实投影永远不受深度分布影响，只是中心处的深度一阶导数为零。较大的深度跨度会显露高阶非线性效应。
+\section{像素滤波与有限包围范围}
+实际光栅器必须考虑最小像素覆盖与数值稳定性，通常使用
+\begin{equation}\widetilde\Sigma_{2D}=\Sigma_{2D}+\epsilon I.\end{equation}
+经典参考实现中可以看到对屏幕协方差对角线加 $0.3$ 的处理，其单位是像素平方；它不是三维尺度增加 0.3，也不是统一的物理常数。抗锯齿扩展可能采用不同滤波和补偿，不应把这一步视为已经彻底解决所有采样问题。
+
+核的无限尾部不可能逐像素处理。系统会根据特征值估计覆盖半径，使用若干标准差的包围范围，并跳过很小的像素贡献。以最大特征值为依据的包围圆通常比椭圆更保守，但更方便确定相交图像块。有限截断是工程近似，不是高斯本身具有边界。
+\takeaway{世界到相机是精确的仿射变换；透视投影的高斯形状传播是一阶近似。这个区别解释了为什么巨大、离相机很近或深度跨度很大的高斯可能表现不好。}
+\par\medskip\noindent\textbf{自测}\quad
+屏幕标准差减半时，协方差应变为原来的多少？为什么 $\Sigma_{2D}=J\Sigma_c$ 不成立？

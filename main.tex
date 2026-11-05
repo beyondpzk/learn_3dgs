@@ -1,0 +1,66 @@
+\documentclass[UTF8,11pt,oneside,openany,fontset=none]{ctexbook}
+\usepackage[a4paper,margin=25mm,headheight=15pt]{geometry}
+\usepackage{amsmath,amssymb,graphicx,booktabs,xcolor,hyperref,fancyhdr,listings}
+\IfFontExistsTF{Songti SC}{
+  \setCJKmainfont{Songti SC}
+  \setCJKsansfont{Heiti SC}
+  \setCJKmonofont{Songti SC}
+}{
+  \setCJKmainfont{FandolSong-Regular}[BoldFont=FandolSong-Bold]
+  \setCJKsansfont{FandolHei-Regular}
+  \setCJKmonofont{FandolFang-Regular}
+}
+\definecolor{ink}{HTML}{15354A}
+\definecolor{accent}{HTML}{007F86}
+\hypersetup{colorlinks=true,linkcolor=ink,citecolor=accent,urlcolor=accent,pdftitle={从零理解 3D Gaussian Splatting}}
+\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small 从零理解 3D Gaussian Splatting}\fancyhead[R]{\small 基础篇}\fancyfoot[C]{\thepage}
+\setlength{\parskip}{0.25em}
+\raggedbottom
+\linespread{1.2}
+\ctexset{chapter={beforeskip=24pt,afterskip=24pt}}
+\setlength{\emergencystretch}{3em}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\fig}[2]{\begin{figure}[htbp]\centering\includegraphics[width=0.94\textwidth]{figures/#1.pdf}\caption{#2}\label{fig:#1}\end{figure}}
+\newcommand{\takeaway}[1]{\begin{quote}\color{ink}\textbf{请记住：}#1\end{quote}}
+\begin{document}
+\begin{titlepage}\centering
+\vspace*{20mm}{\Large 图解 · 推导 · 实践}\par\vspace{12mm}
+{\Huge\bfseries 从零理解\par\vspace{5mm}3D Gaussian Splatting}\par\vspace{10mm}
+{\LARGE 从多视图照片到可渲染的三维场景}\par\vspace{13mm}
+\includegraphics[width=0.9\textwidth,height=75mm,keepaspectratio]{figures/cover.pdf}
+\vfill{\large 中文学习书稿 · 基础篇 v0.1}\par\vspace{4mm}
+{2026 年 11 月}\par
+\end{titlepage}
+\frontmatter
+\chapter*{如何使用这本书}
+这本书面向第一次接触 3D Gaussian Splatting（3DGS）的读者。你不需要已经学过 NeRF，也不需要先会写 CUDA。建议具备高中函数、向量和导数的直觉；涉及矩阵、协方差和链式法则时，本书会补齐必要解释。
+
+我们的主线是一个具体问题：给定同一个静态场景的多张照片，怎样生成一个从未拍摄过的视角？先弄清楚照片是怎样形成的，再理解一个高斯怎样投到照片上，最后研究怎样让大量高斯自动调整成合理的场景。
+
+本稿聚焦 Kerbl 等人在 2023 年提出的经典 3DGS。后续工作只作为延伸阅读，不把其能力混入原始方法。书中的数学图均为本项目脚本原创生成，属于教学示意或合成实验，不是实拍重建结果。所有数值实验均可在普通 CPU 上复现。
+
+建议分四次阅读：第一次读第 1--3 章，建立表示和数学直觉；第二次读第 4--6 章，手算一次投影和遮挡；第三次读第 7--8 章，理解训练和工程；第四次完成第 9 章实验，并按第 10 章指引阅读论文和源码。每章末尾提供自测，附录给出答案。不要只记住公式，尽量解释每个符号的单位、形状和物理含义。
+
+这是可持续扩展的学习仓库，不是原论文的逐句翻译。文献编号指向书末完整参考条目，代码阅读路径与资料来源另有说明。初学阶段优先掌握基本模型，再讨论抗锯齿、几何表面与动态场景等改进。
+\begingroup\small
+\tableofcontents
+\endgroup
+\listoffigures
+\mainmatter
+\include{chapters/01-overview}
+\include{chapters/02-camera}
+\include{chapters/03-gaussian}
+\include{chapters/04-projection}
+\include{chapters/05-compositing}
+\include{chapters/06-appearance}
+\include{chapters/07-training}
+\include{chapters/08-system}
+\include{chapters/09-lab}
+\include{chapters/10-reading}
+\appendix
+\include{chapters/appendix}
+\backmatter
+\begingroup\small\linespread{1.1}\selectfont
+\bibliographystyle{plain}\bibliography{references}
+\endgroup
+\end{document}
