@@ -1287,6 +1287,105 @@ NoPoSplat\cite{svNop} 选择共享的规范坐标系，让网络结合多张图�
 
 论文表 6 在 A100 上把推理与渲染分开。以 Middlebury 为例，预测为 0.912 秒，渲染为 0.010 秒。按这两个时间简单估算，复用同一份场景渲染 60 张图需 $0.912+60\times0.010=1.512$ 秒，未计文件读写。若每帧重新预测，做的是完全不同的工作。单张正面照即使能生成自然的小幅视差，也没有提供建筑背面真实窗户数量的证据。
 
+\clearpage
+\section{HY-World 2.0：一张全景图怎样变成可漫游的场景？}
+\label{sec:hyworld}
+站在办公室门口拍一张 $360^\circ$ 全景图。原地转头能看见身后的门，向左走一步却可能看见原先被显示器挡住的插座。\textbf{转头改变观察方向，走动改变相机中心。}把拼接好的全景图按单中心球面相机处理时，裁出十张朝向不同的透视图，仍然没有十个不同的拍摄位置。
+
+对像素 $(u,v)$，全景投影给出单位射线 $\mathbf r(u,v)$。设相机中心为 $\mathbf C$，沿射线到表面的距离为 $d$，则表面点为
+\[
+  \mathbf X(u,v)=\mathbf C+d(u,v)\,\mathbf r(u,v).
+\]
+照片记录了颜色，距离还需要估计。即使距离完全正确，这条射线上的第一个可见表面也没有记录后面的插座。这里有两个问题要分别解决：\textbf{可见表面在哪里？移开相机以后会露出什么？}
+
+\subsection{沿着 WorldGen 的五个脚本走一遍}
+HY-World 2.0 的总说明介绍各模块，WorldGen 文档给出从全景图出发的执行顺序\cite{hyworld2}。已有完整全景图时，直接准备 \texttt{panorama.png}，跳过负责生成全景图的 HY-Pano 2.0。下面的编号与 WorldGen 脚本一致。
+
+\begin{enumerate}
+\item \textbf{估计几何并规划路线。}WorldNav 在 \texttt{traj\_generate.py} 中预测全景深度，按上式生成初始点云和网格。系统利用导航网格判断哪里可以走，结合视觉语言模型选取观察目标，规划绕行或探索路线。这里的网格只是初步估计。
+\item \textbf{沿轨迹试渲染。}\texttt{traj\_render.py} 把初始点云投影到沿途的虚拟相机，得到 \texttt{render.mp4}。当显示器相对墙面移动，原来被挡住的区域露出空洞。这段视频给下一步提供运动和几何参考。
+\item \textbf{生成新视角。}\texttt{video\_gen.py} 调用 WorldStereo 2.0，结合原始全景图和粗渲染结果生成视频。不同路线可以检索全景参考信息，减少同一物体在不同片段中外观不一致的问题。此时画面里出现的插座仍是模型的猜测。
+\item \textbf{整理多视角训练数据。}在场景合成阶段，WorldMirror 2.0 参与多视角几何恢复。\texttt{gen\_gs\_data.py} 提取图像帧，整理对齐的深度、法线和相机参数，写入 \texttt{gs\_data/}。这样训练器才知道每幅图对应哪个视角、哪些表面。
+\item \textbf{优化当前场景。}\texttt{world\_gs\_trainer.py} 从多个视角反复渲染和更新高斯，结合颜色、深度、法线和掩码约束，进行增密和剪枝。训练后可导出高斯资产，还可通过 TSDF 融合提取表面网格。
+\end{enumerate}
+
+\clearpage
+\subsection{与 2023 年原版 3DGS 比较}
+回想第 9 章的城堡实验。拍摄者移动相机，留下了不同位置的真实照片。现在只有门口的一张全景图，WorldGen 先生成沿途画面，再把这些画面用于训练。沿着数据的来源，可以看清两个流程在哪里汇合。
+
+\begin{center}\small
+\begin{tabular}{@{}p{0.16\linewidth}p{0.35\linewidth}p{0.41\linewidth}@{}}
+\toprule
+环节 & 经典 3DGS\cite{kerbl2023} & HY-World 2.0 全景图流程\cite{hyworld2} \\
+\midrule
+观测来源 & 多个位置拍摄的真实照片 & 一张实拍全景图及沿规划路线生成的多视角画面 \\
+相机与几何 & 常用 COLMAP 做运动恢复结构（SfM），估计相机并生成稀疏点云 & 从全景深度估计起步，规划虚拟相机轨迹，再恢复和对齐多视角几何 \\
+训练目标 & 以实拍图像为监督，使用 $L_1$ 和 D-SSIM 图像损失 & 训练数据包含生成帧，引入深度、法线等额外约束 \\
+共同机制 & 可微渲染、逐场景参数更新和自适应密度控制 & 保留逐场景优化，使用定制的 gsplat 后端和高斯剪枝策略 \\
+主要风险 & 视角覆盖不足、相机误差、弱纹理导致匹配失败 & 还要考虑预测深度偏差、生成内容失真和跨路线不一致 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{怎样看最终的漫游视频？}训练结束后，给同一份高斯模型指定一条新路线，再逐帧渲染成 MP4。可以暂停在显示器侧面，比较粗渲染、生成视频和最终漫游。粗渲染有洞、生成视频出现插座、最终漫游中插座稳定可见，说明模型学会了在不同视角保持这个细节。要确认办公室里真的有插座，还得从侧面补拍一张未参与训练的照片。
+
+\subsection{如果已经有激光点云和照片，可以从哪里开始？}
+若已有多位置 RGB 照片、每帧相机内外参和配准好的激光点云，可以跳过轨迹规划和新视角生成，直接准备训练数据。最实用的检查是把点云投回几张照片，检查近处桌沿和远处门框能否同时对齐。若边缘随运动方向错开，先查时间同步、运动补偿和传感器外参。
+
+使用经典训练器时，可将相机和点云转换为它支持的格式，用点云初始化高斯。沿用 WorldGen 训练器时，还要按配置准备深度、法线、掩码等数据。只有单站点云和一张全景图时，即使距离测得很准，柜子背面的颜色依然缺少观测。
+
+\takeaway{WorldMirror 2.0 是其中的重建模块。单张全景图能够扩展成可漫游场景，还依赖 WorldNav 和 WorldStereo 2.0。比较耗时时，应分别记录视角生成、几何恢复、逐场景训练和最终渲染。用于仿真时，碰撞网格的尺度和通行间隙应另用实测数据校验。}
+
+\clearpage
+\section{Mesh 是什么？用两个三角形搭一张桌面}
+\label{sec:mesh}
+在办公室漫游时，你能看见一张桌子。现在让仿真中的小球落到桌面上，物理引擎需要知道小球在哪里接触桌面、接触面的方向是什么。\textbf{网格（Mesh）用顶点和它们之间的连接关系描述形状。}这里讨论最常用的三角形表面网格。每个顶点记录一个三维位置，每个三角面按顺序引用三个顶点，相邻的面可以共用一条边。
+
+\subsection{四个坐标怎样变成一块连续的表面？}
+设桌面长 $1.2$ 米、宽 $0.6$ 米，离地 $0.75$ 米。取竖直向上为 $z$ 轴，四个角的坐标为
+\[
+ A=(0,0,0.75),\quad B=(1.2,0,0.75),\quad C=(1.2,0.6,0.75),\quad D=(0,0.6,0.75).
+\]
+\begin{center}
+\setlength{\unitlength}{1mm}
+\begin{picture}(138,36)
+\color{ink}
+\multiput(8,5)(0,24){2}{\line(1,0){48}}
+\multiput(8,5)(48,0){2}{\line(0,1){24}}
+\color{accent}\put(8,5){\line(2,1){48}}
+\multiput(8,5)(48,0){2}{\circle*{1.5}}
+\multiput(8,29)(48,0){2}{\circle*{1.5}}
+\color{ink}
+\put(3,3){$A$}\put(58,3){$B$}\put(58,28){$C$}\put(3,28){$D$}
+\put(36,10){$F_1$}\put(21,21){$F_2$}
+\put(70,25){顶点表：$V=(A,B,C,D)$}
+\put(70,16){面表：$F_1=(A,B,C),\quad F_2=(A,C,D)$}
+\put(70,7){共享边：\textcolor{accent}{$AC$}（桌面俯视图）}
+\end{picture}
+\end{center}
+只保存四个角，得到的是四个离散点。再写入两条面记录，两个三角形就覆盖了整块桌面。选取桌面内部的点 $P=(0.9,0.15,0.75)$，可以验证
+\[
+ P=0.25A+0.50B+0.25C.
+\]
+三个权重非负且和为 1，说明 $P$ 落在第一个三角形内。即使顶点表里没有 $P$，从它正上方竖直向下发射的射线仍会击中桌面。按图中顺序，$(B-A)\times(C-A)$ 指向上方，交换两个顶点的顺序就会翻转法线。
+
+\subsection{同一张桌子，三种资产各自保存了什么？}
+\begin{center}\small
+\begin{tabular}{@{}p{0.19\linewidth}p{0.36\linewidth}p{0.37\linewidth}@{}}
+\toprule
+表示 & 存储内容 & 用桌面做一次检查 \\
+\midrule
+点云 & 空间采样点，可附带颜色或法线 & 哪些位置有测量样本？点之间如何连接还需推断。\\
+三角网格 & 顶点和面，可附带纹理坐标、材质 & 射线先碰到哪个面？可计算交点和表面法线。\\
+3DGS & 高斯中心、尺度、旋转、不透明度和颜色参数 & 从门口看桌面是什么颜色？渲染时合成高斯贡献。\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{回到 HY-World 2.0。}前期规划路线用的是初步估计的网格。后期可用截断有符号距离场（TSDF）融合多个视角的深度：在空间网格中累计表面附近的带符号距离，再从距离为零的位置提取三角面。深度偏差也会进入网格。检查 PLY 文件时，可以看文件头里是否有数量大于零的 \texttt{element face}，仅凭扩展名无法区分点云、高斯和网格。
+
+\takeaway{图中的两个三角形只定义了桌子的上表面。要模拟机器人从桌下穿过，还要建出桌板厚度和桌腿，核对米制尺度与净空，并为物理引擎配置碰撞形状。}
+
 \section{EcoSplat：能不能在预测之前就指定高斯预算？}
 第 10 章用每像素一个高斯解释了输出形状。假设每张输入的预测网格是 $256\times256$，24 张图一共会给出 1572864 个候选。即使新照片只比上一张横移一点，固定按像素预测也要再分配一整张网格。这里的数量是教学算例。
 
@@ -1759,6 +1858,11 @@ Kong 等.
 Wang 等.
 \newblock RetimeGS: Continuous-Time Reconstruction of 4D Gaussian Splatting.
 \newblock CVPR 2026。 \href{https://openaccess.thecvf.com/content/CVPR2026/html/Wang_RetimeGS_Continuous-Time_Reconstruction_of_4D_Gaussian_Splatting_CVPR_2026_paper.html}{论文入口}。
+
+\bibitem{hyworld2}
+Tencent Hunyuan.
+\newblock HY-World 2.0，代码版本 \texttt{df9988e}。
+\href{https://github.com/Tencent-Hunyuan/HY-World-2.0/blob/df9988efb87bfc0f4947eb3889411cf957478b06/README_zh.md}{中文总说明}、\href{https://github.com/Tencent-Hunyuan/HY-World-2.0/blob/df9988efb87bfc0f4947eb3889411cf957478b06/hyworld2/worldgen/README.md}{WorldGen 五阶段流程}、\href{https://github.com/Tencent-Hunyuan/HY-World-2.0/blob/df9988efb87bfc0f4947eb3889411cf957478b06/DOCUMENTATION_zh.md}{WorldMirror 2.0 技术文档}。
 
 \end{thebibliography}
 
