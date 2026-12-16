@@ -13,7 +13,7 @@
 \definecolor{ink}{HTML}{15354A}
 \definecolor{accent}{HTML}{007F86}
 \hypersetup{colorlinks=true,linkcolor=ink,citecolor=accent,urlcolor=accent,pdftitle={从零理解 3D Gaussian Splatting}}
-\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small 从零理解 3D Gaussian Splatting}\fancyhead[R]{\small 基础篇}\fancyfoot[C]{\thepage}
+\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small 从零理解 3D Gaussian Splatting}\fancyhead[R]{\small 3DGS}\fancyfoot[C]{\thepage}
 \setlength{\parskip}{0.25em}
 \raggedbottom
 \linespread{1.2}
@@ -28,8 +28,8 @@
 {\Huge\bfseries 从零理解\par\vspace{5mm}3D Gaussian Splatting}\par\vspace{10mm}
 {\LARGE 从多视图照片到可渲染的三维场景}\par\vspace{13mm}
 \includegraphics[width=0.9\textwidth,height=75mm,keepaspectratio]{figures/cover.pdf}
-\vfill{\large 中文学习书稿 · 基础篇 v0.1}\par\vspace{4mm}
-{2026 年 11 月}\par
+\vfill{\large 中文学习书稿 · 基础篇与研究进展 v0.2}\par\vspace{4mm}
+{2026 年 12 月}\par
 \end{titlepage}
 \frontmatter
 \chapter*{如何使用这本书}
@@ -37,9 +37,9 @@
 
 我们的主线是一个具体问题：给定同一个静态场景的多张照片，怎样生成一个从未拍摄过的视角？先弄清楚照片是怎样形成的，再理解一个高斯怎样投到照片上，最后研究怎样让大量高斯自动调整成合理的场景。
 
-本稿聚焦 Kerbl 等人在 2023 年提出的经典 3DGS。后续工作只作为延伸阅读，不把其能力混入原始方法。书中的数学图均为本项目脚本原创生成，属于教学示意或合成实验，不是实拍重建结果。所有数值实验均可在普通 CPU 上复现。
+本稿聚焦 Kerbl 等人在 2023 年提出的经典 3DGS。第 11--13 章单独讨论后续工作，把论文报告、教学算例与本书复现结果分开。书中的数学图均为本项目脚本原创生成，属于教学示意或合成实验，不是实拍重建结果。第 9 章前四个实验可在普通 CPU 上复现，章末实拍重建另需 COLMAP 和 CUDA 环境。
 
-建议分四次阅读：第一次读第 1--3 章，建立表示和数学直觉；第二次读第 4--6 章，手算一次投影和遮挡；第三次读第 7--8 章，理解训练和工程；第四次完成第 9 章实验，并按第 10 章指引阅读论文和源码。每章末尾提供自测，附录给出答案。不要只记住公式，尽量解释每个符号的单位、形状和物理含义。
+建议分四次阅读：第一次读第 1--3 章，建立表示和数学直觉；第二次读第 4--6 章，手算一次投影和遮挡；第三次读第 7--8 章，理解训练和工程；第四次完成第 9 章实验，并按第 10 章指引阅读论文和源码。完成城堡实验后，第 11 章讨论投影、表面和优化，第 12 章讨论前馈与效率，第 13 章讨论动态场景、定位、语义与编辑。附录提供自测参考答案。不要只记住公式，尽量解释每个符号的单位、形状和物理含义。
 
 这是可持续扩展的学习仓库，不是原论文的逐句翻译。文献编号指向书末完整参考条目，代码阅读路径与资料来源另有说明。初学阶段优先掌握基本模型，再讨论抗锯齿、几何表面与动态场景等改进。
 \begingroup\small
@@ -266,6 +266,74 @@ $\mathbf c_i\in\R^3$ 表示 RGB。所有权重与背景残余相加为 1，因�
 \begin{equation}\mathbf C=0.6(1,0,0)+0.4\times0.5(0,0,1)=(0.6,0,0.2).\end{equation}
 余下 $0.4\times0.5=0.2$ 的权重给了黑背景。交换顺序得到 $(0.3,0,0.5)$。覆盖率同为 0.8，但颜色不同。这说明透明度合成不具有交换性，不能先把高斯颜色简单相加、最后再归一化。
 \fig{compositing}{两个部分重叠的二维高斯。左图为红色在前，中图为蓝色在前；右图展示同一像素的贡献账本（固定 alpha 为 0.6 与 0.5），说明顺序如何改变颜色权重。背景为黑色。}
+
+\section{把投影和合成连起来：从一个高斯到整张图}
+\label{sec:render-pixel}
+图片是一张像素表，每一格只需要三个数 $(R,G,B)$。渲染器拿到相机和高斯后，要回答两个问题：每个高斯会影响哪些格子？每一格最后留下多少红、绿、蓝？第 4 章的投影决定影响的范围，本章的合成决定最终的颜色。给定训练好的模型和一台新相机，即使没有这台相机拍的照片，也可以完成这两步。
+
+\subsection{跟踪一个红色高斯覆盖的像素}
+沿用第 4 章的例子。相机系中心为 $(0,0,2)$，投影中心为 $(320,240)$，水平和竖直标准差分别为 8 和 4 像素。设当前方向的颜色为纯红 $(1,0,0)$，不透明度为 $0.8$。为便于手算，忽略像素滤波和截断。这个高斯写到每个像素的有效不透明度为
+\[
+ \alpha(u,v)=0.8\exp\left[-\frac12\left(
+ \frac{(u-320)^2}{8^2}+\frac{(v-240)^2}{4^2}\right)\right].
+\]
+它在黑背景上画出一个中心亮、边缘逐渐变暗的红色椭圆。下面每格都对应一个真实的像素坐标，数字是红通道的值。为方便看出形状，横向每隔 8 个像素、纵向每隔 4 个像素取一个样本。
+
+\begin{center}\small
+\begin{tabular}{c|ccccc}
+$v\backslash u$ & 304 & 312 & 320 & 328 & 336\\\hline
+232 & 0.015 & 0.066 & 0.108 & 0.066 & 0.015\\
+236 & 0.066 & 0.294 & 0.485 & 0.294 & 0.066\\
+240 & 0.108 & 0.485 & \textbf{0.800} & 0.485 & 0.108\\
+244 & 0.066 & 0.294 & 0.485 & 0.294 & 0.066\\
+248 & 0.015 & 0.066 & 0.108 & 0.066 & 0.015
+\end{tabular}
+\end{center}
+
+现在看 $(328,240)$。沿水平方向走了一个标准差，故红色权重为 $0.8e^{-1/2}\approx0.485$。若后面还有一个蓝色高斯，在这个像素的有效 $\alpha$ 为 $0.5$，它能贡献的蓝色只有剩余部分的一半。黑背景下
+\[
+ \mathbf C(328,240)=(\alpha,0,(1-\alpha)\times0.5)
+ \approx(0.485,0,0.257).
+\]
+这里计算时使用未舍入的权重。乘以 255 后四舍五入，约为 $(124,0,66)$。一个高斯可以覆盖许多像素，同一个像素也可以收到许多高斯的贡献。这两种关系正是理解 splatting 的关键。
+
+\subsection{动手验证：拖动高斯，观察同一个像素}
+\href{run:./render_lab.html}{\textbf{打开交互式渲染演示《从高斯到像素》}}。
+若 PDF 阅读器限制打开本地链接，请在浏览器中打开与 \path{main.tex} 同目录的 \path{render_lab.html}。演示可离线使用。画面放大了主点附近的 $120\times80$ 个像素，白色十字标出当前采样位置。拖动十字可以读取不同像素的颜色。
+
+每轮先点“恢复书中算例”，将十字留在 $(328,240)$。蓝色高斯的深度固定为 3 米。先预测颜色会怎样变化，再动手验证。
+\begin{enumerate}
+\item \textbf{看覆盖范围。}取消勾选“显示蓝色高斯”。将红色高斯的深度从 2 米调到 4 米。投影中心仍在 $(320,240)$，水平标准差却从 8 像素缩到 4 像素。同样是向右偏 8 像素，采样点从距中心一个标准差变成两个标准差，红色贡献从 $0.485$ 降到 $0.108$。
+\item \textbf{看遮挡顺序。}恢复算例并保留蓝色高斯。将红色高斯从 2 米移到 4 米，观察它越过 3 米时的变化。蓝色高斯转到前面，先占用一半权重，后方红色只能贡献约 $0.108\times0.5=0.054$。此时像素的 8 位 RGB 约为 $(14,0,128)$，初始值为 $(124,0,66)$。
+\item \textbf{区分移动与变透明。}恢复算例，把红色高斯的中心横坐标调到 $2$ 厘米。投影向右移动 $800\times0.02/2=8$ 像素，恰好落到十字上。此时红色权重为 $0.8$。再把不透明度降到 $0.4$，中心保持不动，后方蓝色的贡献从 $0.1$ 增至 $0.3$。
+\end{enumerate}
+
+\subsection{渲染器怎样填满整张像素表}
+下面把计算分成按高斯处理和按像素处理两段。第一段为每个可见高斯计算中心、二维协方差、深度和当前观察方向的颜色，并把它加入覆盖到的图像块。第二段让同一块内的像素共享一份按中心深度排列的候选列表。每个像素单独计算权重，因而相邻像素即便看到同一批高斯，颜色也可以不同。
+\begingroup\small
+\begin{verbatim}
+tiles = empty_tile_lists(camera.width, camera.height)
+for G in gaussians:
+    if not visible_candidate(G, camera): continue
+    m, S, z = project_and_filter(G, camera)
+    rgb = eval_SH(G.sh, normalize(G.xyz - camera.center))
+    Q = inverse(S)
+    for tile in covered_tiles(m, S):
+        tiles[tile].append((z, m, Q, G.opacity, rgb))
+
+for tile in tiles:
+    ordered = sort_near_to_far(tiles[tile])
+    for p in pixels(tile):
+        C, T = (0, 0, 0), 1
+        for z, m, Q, opacity, rgb in ordered:
+            d = p - m
+            alpha = opacity * exp(-0.5 * dot(d, Q @ d))
+            C = C + T * alpha * rgb
+            T = T * (1 - alpha)
+        image[p] = C + T * background
+\end{verbatim}
+\endgroup
+伪代码中的 \texttt{opacity} 已经过 sigmoid，\texttt{rgb} 是三通道向量，实际实现还有小贡献截断与提前终止。若某个像素没有候选高斯，它会保留背景色。城堡实验的图像有 $960\times708=679680$ 个像素。GPU 并行完成各像素的合成，输出三个颜色通道。训练时再将它们与实拍照片比较，反向传播沿这条计算路径返回。
 \section{为什么可以提前终止}
 逐个处理时，可以使用递推 $\mathbf C\leftarrow\mathbf C+T\alpha_i\mathbf c_i$、$T\leftarrow T(1-\alpha_i)$。如果 $T$ 已经非常小，后面高斯对最终颜色的影响通常很小，于是可以停止计算。对于每个通道都在 $[0,1]$ 的颜色，忽略剩余部分的绝对误差有与剩余 $T$ 相关的上界。但球谐产生的颜色未必严格限制在这个区间，所以这不是所有代码路径上的无条件误差保证。
 \section{与体渲染公式的联系和区别}
@@ -321,10 +389,40 @@ $\mathbf d$ 为单位方向，$\ell$ 是阶数，$m$ 索引这一阶的基函数
 正向问题是给定高斯和相机，计算图像；反向问题是给定图像和相机，寻找高斯参数。写成
 \begin{equation}\Theta^*=\arg\min_\Theta\sum_{k\in\mathcal T}\mathcal L(\mathcal R(\Theta;K_k,R_k,t_k),I_k).\end{equation}
 $\mathcal T$ 表示训练视角。这个问题高度非凸，不同参数组合可能产生近似相同的图像。因此初始化、视角覆盖、优化策略与参数约束都很重要。经典基线通常将已经估计好的相机作为固定输入；联合优化相机或曝光属于需要明确区分的扩展设置。
+
+\subsection{一个高斯必须被几台相机看到？}
+\label{sec:multiview-learning}
+先想象一扇窗户。COLMAP 要从照片三角化出窗角的深度，需要在至少两个有足够视差的视角中找到对应观测。3DGS 接手后，训练目标里没有逐个检查高斯被几台相机看到的条件。它把同一组高斯从不同相机渲染出来，比较每张图与对应实拍照片的差异。一个新分裂出来的高斯甚至没有自己的 COLMAP 特征轨迹。
+
+为什么一张照片有时也能拟合得很好？在相机坐标系里，把高斯中心从 $(X,Y,Z)$ 移到 $(2X,2Y,2Z)$，投影中的 $X/Z$ 和 $Y/Z$ 都不变。再把三个轴的尺度都放大一倍，局部投影雅可比缩小为一半，投影协方差也保持不变。若它孤立可见、颜色不变且不触发裁剪，这台相机几乎看不出区别。换一台有横向位移的相机，两种深度通常会投到不同的像素。
+
+这就是多视角约束的来源。一个高斯只要对某张训练图的像素有贡献，就可能从那张图得到梯度。另一个视角若也能看到它，就能进一步约束同一组参数。完全被遮挡的视角难以提供有效的直接监督。关键在于视差、可见性和观测是否一致，简单重复同一角度的照片无法消除上述深度歧义。
 \section{初始化：从稀疏几何出发}
 典型流程以 SfM 点作为高斯中心，从点云颜色初始化零阶球谐，利用邻近点距离设置尺度，先用简单旋转和较低不透明度开始。点云只是一组稀疏线索，不需要已经是完整密集表面。
 
 为什么邻近距离有用？若点很稀，初始高斯过小会留下大面积空洞；若点很密，高斯过大则会过度模糊。局部点间距给尺度提供了一种与场景采样密度一致的起点。该启发式不保证最优，离群点仍然可能造成异常。
+
+\subsection{把一批高斯写成可学习张量}
+\label{sec:learnable-tensors}
+把当前的 $N$ 个高斯想成一张表。第 $i$ 行描述第 $i$ 个高斯，渲染器读这张表，优化器根据梯度修改表中的数。官方实现把五类属性拆成六个浮点张量，分别用 \texttt{nn.Parameter} 包装，再显式交给 Adam。以下采用最高三阶球谐，形状中的第一维始终对齐。
+\begin{center}\small
+\begin{tabular}{@{}llp{73mm}@{}}\toprule
+参数名 & 形状 & 从初值到渲染属性\\\midrule
+\texttt{\_xyz} & $N\times3$ & 初值取三维点坐标，直接作为中心 $\boldsymbol\mu$。\\
+\texttt{\_scaling} & $N\times3$ & 存对数尺度 $\ell$，使用 $s=\exp(\ell)$ 保证尺度为正。\\
+\texttt{\_rotation} & $N\times4$ & 初值为 $(1,0,0,0)$，归一化后构造旋转矩阵。\\
+\texttt{\_opacity} & $N\times1$ & 存 $a=\log(o/(1-o))$，使用 $o=\sigma(a)$。初始 $o=0.1$，故 $a\approx-2.197$。\\
+\texttt{\_features\_dc} & $N\times1\times3$ & 由归一化 RGB 初始化的零阶球谐系数。\\
+\texttt{\_features\_rest} & $N\times15\times3$ & 高阶球谐系数，初值为零，按观察方向求值。\\\bottomrule
+\end{tabular}
+\end{center}
+第 9 章的城堡实验从 $8748$ 行开始，共 $8748\times59=516132$ 个高斯参数标量。最高三阶的存储空间一开始就分配好，起初仅使用零阶，之后每 1000 步提高一阶，最高到三阶。球谐系数可学习，观察方向由相机和高斯的位置算出。
+
+以尺度为例，若最近三个邻点的距离为 $d_1,d_2,d_3$，三个轴共用初始尺度
+\[
+s_0=\sqrt{\max\left(\frac{d_1^2+d_2^2+d_3^2}{3},10^{-7}\right)}.
+\]
+优化器更新 $\ell$，渲染时再从尺度与旋转计算协方差。按链式法则，$\partial\mathcal L/\partial\ell_j=s_j\,\partial\mathcal L/\partial s_j$。即使一次更新让 $\ell_j$ 变成负数，对应的物理尺度仍为正。
 \section{图像损失衡量什么}
 经典目标结合像素 $L_1$ 和结构相似性项：
 \begin{equation}
@@ -348,6 +446,18 @@ $L_1$ 直接比较每个颜色通道，SSIM\cite{wang2004}还比较局部亮度�
 \frac{\partial g}{\partial s}=g\frac{(p-\mu)^2}{s^3}.
 \end{equation}
 第一个式子说明核中心怎样朝像素方向移动；第二个式子说明加大尺度如何增加离中心像素的覆盖。最终参数更新方向还要乘上损失与合成链中的其他导数，不能只凭这两个式子的符号判断整个更新。
+
+\subsection{手算一次反向传播：一个像素偏暗了}
+假设某个像素只有一个高斯覆盖，背景为黑色。只看一个颜色通道，令该处的二维高斯核值 $g=0.5$，不透明度 $o=0.4$，颜色 $c=0.8$。渲染值为 $\hat I=goc=0.16$，实拍值为 $I=0.30$。先只看这一个通道的绝对误差 $L=|\hat I-I|=0.14$，暂时略去全图平均和结构项。
+\[
+ \frac{\partial L}{\partial\hat I}=-1,\qquad
+ \frac{\partial L}{\partial c}=-go=-0.20,\qquad
+ \frac{\partial L}{\partial o}=-gc=-0.40.
+\]
+继续追到存储的参数。由 $o=\sigma(a)$ 得
+$\partial L/\partial a=-0.40\,o(1-o)=-0.096$。若只用零阶球谐且颜色未被截断，$c=0.5+C_0 b_0$，故 $\partial L/\partial b_0=-0.20C_0$。沿负梯度走一小步，这两项都倾向于让像素变亮。
+
+还有第三条路。改变中心或形状也会改变 $g$。同一高斯覆盖的其他像素可能已经太亮，其他视角也可能要求它保持原位。反向传播会汇总当前图像中各像素的贡献，后续迭代还会从其他相机继续修正。一个像素偏暗并不能单独确定哪一个三维参数错了。
 \section{为什么还要增加和删除高斯}
 固定少量高斯可能无法表达细节；一开始就放极多高斯又浪费资源。原方法交替优化和进行自适应密度控制。大致根据可见高斯的屏幕位置梯度统计判断哪里需要更多表示能力，再结合三维尺度选择操作。
 \fig{density}{自适应密度控制的概念示意。小尺度且梯度大的区域可克隆；大尺度且梯度大的高斯可分裂为更小高斯；低不透明度等低贡献高斯可裁剪。这里的摆放仅用于解释策略，不是原始代码的精确采样轨迹。}
@@ -358,10 +468,140 @@ $L_1$ 直接比较每个颜色通道，SSIM\cite{wang2004}还比较局部亮度�
 \end{itemize}
 这些规则并不是“哪个像素误差最大就在那里加点”的同义表达。统计量、可见性、累计方式、阈值和尺度判定都会影响结果。增删高斯改变参数集合，是离散操作；不要说整个训练过程处处光滑可微。排序、裁剪、提前终止也具有离散边界，可微光栅化主要是对当前分支中的连续参数计算梯度。
 \clearpage
+\subsection{高斯变多了，可学习参数也会变多吗？}
+\label{sec:resize-gaussians}
+会。先区分三个数量。每个高斯占用的参数标量数固定为 59，存放它们的参数张量共有 6 个，而每个张量的第一维 $N$ 可以改变。因此，最高三阶球谐配置下，高斯部分的可学习参数量是 $P(N)=59N$。这里按分配的标量计数，包含尚未启用的高阶系数，不含梯度和优化器状态。
+
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}\toprule
+城堡实验 & 高斯数 $N$ & 参数张量数 & 参数标量数\\\midrule
+初始化 & 8,748 & 6 & 516,132\\
+第 7000 步保存 & 329,928 & 6 & 19,465,752\\\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{为什么平时训练神经网络很少这样做？}
+例如一个全连接层输出 128 维特征，下一层就要接收这 128 维。如果为前一层新增一个输出，还要修改下一层的权重形状。把网络宽度固定下来，层间尺寸自然一直匹配。自动微分本身只要求当前计算中的运算和梯度形状相容。PyTorch 在下一次前向传播时重新构建计算图，可以使用替换后的参数。
+
+经典 3DGS 直接学习一组高斯。渲染器能遍历当前这批高斯，把它们合成一张 $H\times W$ 的 RGB 图像。增加一个高斯，只需让位置、尺度、旋转、不透明度和两组球谐张量各增加一行。图像尺寸仍由相机决定，同一张目标照片和同一个损失函数可以继续使用。
+
+\textbf{用四行数据跟踪一次变化。}假设原来有 $A,B,C$ 三个高斯。将 $B$ 分裂为两个更小的高斯，移除父高斯 $B$，就得到
+\[
+ [A,B,C]\ \longrightarrow\ [A,C,B_1,B_2].
+\]
+位置张量从 $3\times3$ 变成 $4\times3$，高阶球谐张量从 $3\times15\times3$ 变成 $4\times15\times3$。其余张量按同一顺序改动，确保第二行的中心和颜色都属于 $C$。参数量从 177 变为 236。若同一次操作还裁掉一个高斯，净增加量就为零。
+
+\textbf{谁决定何时增加一行？}训练循环统计每个可见高斯的屏幕中心梯度范数，在多次观测上取平均。参考实现对达到阈值的高斯按其最大轴尺度分流，小的克隆，大的分裂。低不透明度等条件触发裁剪。梯度提供判断依据，代码执行增删。Adam 只更新当前已有参数的数值，无需计算损失对整数 $N$ 的导数。
+
+\subsection{换了参数张量，Adam 怎样接着训练？}
+Adam 为每个参数标量记录梯度的一阶矩和二阶矩估计，分别存放在 \texttt{exp\_avg} 和 \texttt{exp\_avg\_sq} 中。以上面的例子为例，位置参数的一阶矩按行变为
+\[
+ [m_A,m_B,m_C]\ \longrightarrow\ [m_A,m_C,0,0].
+\]
+二阶矩做同样的操作。子高斯可以继承父高斯的颜色等属性，同时从零开始积累自己的矩估计。该实现沿用这个参数张量的 Adam 步数计数器，新行没有单独的计数器。
+
+仅给模型的 \texttt{\_xyz} 赋一个新的 \texttt{nn.Parameter} 有个隐患。Adam 的参数组仍可能指向旧对象。下面把官方代码分开执行的裁剪与追加合并演示。每组只有一个参数张量，\texttt{keep} 是保留旧行的布尔掩码，\texttt{extra} 是要追加的属性值。示例采用默认 Adam，未开启 AMSGrad。
+
+\begingroup\small
+\begin{verbatim}
+import torch
+from torch import nn
+@torch.no_grad()
+def resize_group(opt, group, keep, extra):
+    old = group["params"][0]
+    new = nn.Parameter(torch.cat([old[keep], extra], dim=0))
+    state = opt.state.pop(old, None)
+    if state is not None:
+        for key in ("exp_avg", "exp_avg_sq"):
+            zeros = torch.zeros_like(extra)
+            state[key] = torch.cat([state[key][keep], zeros], dim=0)
+        opt.state[new] = state
+    group["params"][0] = new
+    return new
+\end{verbatim}
+\endgroup
+
+调用者还要把返回值写回模型，例如对位置组执行
+\begin{verbatim}
+G._xyz = resize_group(opt, xyz_group, keep, extra_xyz)
+\end{verbatim}
+其余五组使用同一个掩码和各自的新属性。官方实现的 \texttt{cat\_tensors\_to\_optimizer} 负责追加，\texttt{\_prune\_optimizer} 负责筛选。模型还需同步处理可见次数、投影半径和梯度统计。
+
+这里有一个容易忽略的时间顺序。增删发生在本轮反向传播之后，处于 \texttt{no\_grad} 环境。刚创建的参数对象没有继承旧对象的 \texttt{.grad}，本轮 Adam 会跳过这些没有梯度的对象。下一次渲染使用新张量，反向传播才会为它们计算新的梯度。保留的矩估计与本轮梯度是两类不同的数据。
+
+\takeaway{每个高斯有固定的属性布局，场景可以有不同数量的高斯。改变数量时，参数值、优化器引用和历史状态必须一起调整。}
+\clearpage
+
+\subsection{为什么屏幕中心梯度能提示哪里需要增点？}
+\label{sec:screen-grad}
+想象城堡照片中一条深色窗框紧挨着浅色墙面。一个很大的高斯同时覆盖两边。向窗框挪一点可能使窗框对齐，却也可能让墙面变暗。若这个高斯从多个视角看都经常需要大幅调整投影位置，给这片区域增加可独立移动的高斯，可能比继续移动同一个大椭圆更有效。
+
+把这个直觉写成导数。对一个视角，令 $\mathbf m_i$ 为高斯 $i$ 的二维中心，$Q_i$ 为其二维协方差的逆。固定其他属性和排序，对第~\ref{sec:render-pixel}~节中参与合成的像素求导，得到
+\[
+ \nabla_{\mathbf m_i}\mathcal L
+ =\sum_{\mathbf p}
+ \frac{\partial\mathcal L}{\partial\alpha_i(\mathbf p)}
+ \,\alpha_i(\mathbf p)Q_i(\mathbf p-\mathbf m_i).
+\]
+右边把两件事乘在一起。改变该高斯在此像素的不透明度，损失会有多敏感？移动中心，又会让此处的不透明度改变多少？即使某个像素误差很大，若高斯被前景挡住，或者像素恰好位于核中心，它对这条位置梯度的贡献也可能很小。
+
+\textbf{为什么先求长度，再做平均？}在两次观测中，假设光栅器返回的二维梯度分别为 $(0.0004,0)$ 和 $(-0.0004,0)$。先平均向量会得到零。参考实现按每次观测的梯度长度累计，得到的平均值为 $0.0004$。相机变化时，屏幕上向左和向右的含义也随之改变，因此统计调整需求的大小更合适。
+\[
+ D_i=\frac{1}{|\mathcal V_i|}\sum_{k\in\mathcal V_i}
+ \left\|\nabla_{\mathbf m_{ik}}\mathcal L_k\right\|_2 .
+\]
+$\mathcal V_i$ 记录统计期间该高斯通过可见性筛选的迭代，可能重复包含同一台相机。没有观测时按零处理。该值只用于筛选候选高斯，实际移动方向仍由三维参数的梯度和 Adam 决定。
+
+\textbf{城堡实验的具体判据。}按官方实现的梯度坐标约定，$D_i\ge 0.0002$ 时检查三条轴中最大的尺度。若它不超过场景范围参数的 $1\%$，就克隆一份；若超过，就默认分裂为两个更小的高斯并删除父项。上面的数值是教学例子，阈值与光栅器的坐标缩放和损失归一化有关，不能直接当作像素距离。
+
+这个判据有局限。中心位置暂时不准也会产生大梯度，未必需要新高斯。同一张图内，不同像素的梯度在求和时就可能相互抵消，跨视角再取范数无法找回这些信息。因此它是一条分配模型容量的经验规则，不能证明某处一定缺少几何。
+
 \section{不透明度重置与训练循环}
 某些阶段会周期性降低不透明度，帮助抑制过早形成的遮挡和冗余，使有用高斯在后续训练中重新获得贡献。这是一项启发式策略，并不保证每次都改善所有场景。使用官方实现时应记录版本及参数，而不是把某个默认迭代次数当作普适规律。
 
 一次训练迭代的概念流程如下：选取训练相机；投影高斯并计算颜色；分块排序并合成图像；计算损失并反向传播；累计密度控制统计；在规定的阶段做增删或重置；更新参数。不同实现对更新与密度操作的安排可能有所差异，实际复现以代码为准。
+
+\subsection{把一次训练迭代写成伪代码}
+\label{sec:castle-loop}
+城堡实验中，9 张训练照片共享一套高斯。每次从剩余相机中随机取一台，用完一轮再重新装满。没有输入深度图，也没有给高斯中心添加贴回原始点云的损失。每步实际使用
+\[
+ \mathcal L=0.8\,\mathrm{mean}(|\widehat I-I|)
+            +0.2\bigl(1-\mathrm{SSIM}(\widehat I,I)\bigr).
+\]
+例如全图平均绝对误差为 $0.05$，SSIM 为 $0.85$，则损失为 $0.04+0.03=0.07$。PSNR 和 LPIPS 在本实验中用于评估。下列伪代码按官方提交 \texttt{54c035f} 的顺序保留关键操作，省略日志和可选分支。
+\begin{samepage}
+\begin{verbatim}
+G = init_parameters(points_xyz, points_rgb)
+opt = Adam(parameter_groups(G))
+pool = []
+for step in 1..7000:
+    update_position_lr(opt, step)
+    if step % 1000 == 0: raise_sh_degree(G, max_degree=3)
+    if not pool: pool = copy(train_cameras)
+    cam = pop_random(pool)
+    out = render(G, cam)
+    pred, target = out.rgb, cam.image
+    loss = 0.8 * mean(abs(pred - target))
+    loss += 0.2 * (1 - SSIM(pred, target))
+    loss.backward()
+
+    with no_grad():
+        if step == 7000: evaluate_and_save(G)
+        collect_stats(out.xy.grad, out.visible, out.radii)
+        if step > 500 and step % 100 == 0:
+            densify_and_prune(G, opt)
+        if step % 3000 == 0: cap_opacity(G, opt, 0.01)
+        if step < 7000:
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+\end{verbatim}
+\end{samepage}
+
+\textbf{读这段循环时先分清三个动作。}
+\texttt{backward()} 沿可微渲染器反传，把导数写入参数的 \texttt{.grad}。Adam 的 \texttt{step()} 结合历史梯度的一阶与二阶矩估计更新参数。随后清空梯度，避免下一张照片的梯度意外叠加。不同组用不同步长。本次零阶和高阶球谐学习率分别为 $0.0025$ 和 $0.000125$，对数尺度、旋转和不透明度分别为 $0.005$、$0.001$ 和 $0.025$。位置学习率另按场景尺度和步数调度。
+
+\textbf{再看高斯数量何时变化。}伪代码中的 \texttt{out.xy.grad} 指光栅器回传的屏幕空间中心梯度，用于累计可见高斯的密度控制统计。第 600 步首次检查增删，之后每 100 步一次。增删时还要同步调整 Adam 中对应的参数引用和动量状态。第 3000、6000 步将不透明度压到至多 $0.01$。本次训练在默认密度控制截止步数 15000 之前结束。第 7000 步先评估并保存，后续密度操作不会改变已经写出的模型，最后一步也不再执行 Adam 更新。
+
 \takeaway{3DGS 的学习包含两种变化：参数连续变化，以及高斯集合的离散变化。稀疏初始化加上密度控制，是从粗到细的重要机制。}
 \par\medskip\noindent\textbf{自测}\quad
 为什么只增加高斯数量未必改善新视角？对固定像素，若 $p=\mu$，核值对中心的一阶导数是多少？这是否意味着整个图像对中心都没有梯度？
@@ -449,7 +689,267 @@ bash scripts/build.sh
 \section{下一步怎样过渡到真实 3DGS}
 完成这些实验后，再运行官方仓库。先选一个静态、纹理丰富、曝光稳定、连续重叠拍摄的小场景。先确认 COLMAP 相机和点云合理，再训练，保留测试视角并记录迭代数、高斯数、图像指标和资源开销。
 
-官方原始 CUDA 实现通常需要兼容的 NVIDIA GPU 与 CUDA 环境。本项目本身只要求 CPU；这台机器上能编译书稿，并不意味着已能运行官方 CUDA 训练。本次没有下载官方数据集或启动真实场景训练。
+前四个实验只需 CPU。下面在 Linux 服务器上运行官方 CUDA 实现，沿着一张照片的去向，检查从像素到高斯再回到像素的每一步。
+
+\section{实战：用 11 张城堡照片重建新视角}
+\subsection{先把照片和位姿分开}
+本例使用 Pierre Moulon 于 2012 年拍摄的法国索镇城堡照片，来自
+\url{https://github.com/openMVG/ImageDataset_SceauxCastle}。
+下载 master 分支的 ZIP，命名为 \texttt{SceauxCastle.zip}，放进官方 3DGS 仓库的 \texttt{data/}。只复制 JPG，不读附带的内参文件，也不导入现成位姿。试着追踪第一张 \texttt{100\_7100.JPG}。它会参加相机求解，但稍后将从训练损失中留出。
+
+\subsection{第一步的输入和输出：照片怎样变成相机与点云}
+\label{sec:castle-io}
+\textbf{输入。}本次把 11 张 $2832\times2128$ 的 JPG 放进 \path{data/sceaux/raw/}。照片之间要有重叠，还要有足以三角化的视差。若输入来自视频，先抽帧，每帧作为一张独立照片。这里没有提供位姿、深度图、点云或精确标定。指定共享相机和径向畸变模型，COLMAP 可利用照片元数据估计初始焦距，再通过束调整细化相机参数与三维点位置。
+
+\textbf{中间结果。}以 \path{data/sceaux/} 为根目录，依次检查以下文件。
+\begin{enumerate}
+\item 特征提取把相机与照片登记在 SQLite 文件 \path{db} 中。表 \texttt{keypoints} 记录每张图的关键点，\texttt{descriptors} 保存用于比较局部外观的描述子。
+\item 两两匹配把候选对应写入 \texttt{matches}。几何验证后，\texttt{two\_view\_geometries} 保存内点对应和两视图几何信息。此时对应关系仍然以二维特征索引表示。
+\item 建图器从数据库读取对应关系，注册相机、三角化、做束调整。本次在 \path{sfm/0/} 得到一个稀疏模型和配置文件 \path{project.ini}。若有多个互不连通的模型，应检查各自注册了哪些照片。只有成功注册的照片才有该模型中的位姿。
+\end{enumerate}
+
+\textbf{稀疏模型的三个文件。}以下字段按 COLMAP 3.7 的含义列出。二进制文件可用 \texttt{model\_converter} 导出为同名 TXT 阅读。
+\begin{description}
+\item[\texttt{cameras.bin}] 每套内参有相机 ID、投影模型、图像宽高和模型参数。本例 11 帧共用一个相机 ID。原始模型 \texttt{SIMPLE\_RADIAL} 的参数为
+$(f,c_x,c_y,k)=(2973.265,1416,1064,-0.1610)$，其中 $k$ 描述径向畸变。
+\item[\texttt{images.bin}] 每帧有图像 ID、旋转四元数 $(q_w,q_x,q_y,q_z)$、平移 $t$、相机 ID、文件名，以及二维观测列表 $(u,v,\mathrm{point3D\_id})$。其中 $-1$ 表示没有关联三维点。文件名指向照片，RGB 像素仍需从图像文件读取。
+\item[\texttt{points3D.bin}] 每点有三维点 ID、世界坐标 $(X,Y,Z)$、RGB、平均重投影误差和观测轨迹。轨迹中的每一项给出图像 ID 和该图内从零开始的二维点索引。ID 可以不连续，不能直接当成数组下标。
+\end{description}
+
+\textbf{训练前的最后一次转换。}去畸变后，\path{images/} 保存校正照片，整理后的 \path{sparse/0/} 保存对应的三个二进制文件。此时使用 \texttt{PINHOLE}，分辨率 $960\times708$，内参为
+\[
+ K=\begin{bmatrix}968.556&0&480\\0&968.740&354\\0&0&1\end{bmatrix}.
+\]
+必须把这套内参与校正照片配对。去畸变工具还生成了 \path{stereo/} 和稠密重建脚本，本次没有执行稠密重建。首次加载时，3DGS 从三维点文件生成 \path{sparse/0/points3D.ply} 作为输入缓存。训练后保存的 \path{point_cloud.ply} 另含学习到的高斯属性。
+
+\subsection{沿一个真实三维点查回照片}
+在校正模型里，照片 \texttt{100\_7100.JPG} 的图像 ID 为 4，相机 ID 为 1。由四元数得到旋转矩阵 $R$。COLMAP 存的是世界到相机的变换，故
+\[
+ X_c=RX_w+t,\qquad C_w=-R^\mathsf{T}t.
+\]
+这里 $C_w$ 才是相机在世界中的位置。本帧约为 $(-6.57,0.10,0.26)$。单目重建缺少已知长度参照，这些数字不一定以米计。
+
+查三维点 5057，它的颜色为 $(117,122,149)$，轨迹中有 7 次观测。其中 $(4,374)$ 指向图像 4 的第 375 个二维点。反向查该点，得到像素 $(400.401,202.725)$ 和三维点 ID 5057。现在用相机独立算一次投影：
+\begin{align*}
+ X_w&\approx(-3.837,-2.176,12.210)^\mathsf{T},\\
+ X_c&\approx(-1.009,-1.916,12.279)^\mathsf{T},\\
+ (\hat u,\hat v)&=(f_x X_c^{(1)}/X_c^{(3)}+c_x,\,
+ f_y X_c^{(2)}/X_c^{(3)}+c_y)\\
+ &\approx(400.441,202.856).
+\end{align*}
+使用未舍入的坐标计算，这一帧的投影与观测相差约 $0.14$ 像素。它只衡量一个点在一张图上的误差。模型中该点记录的平均误差约为 $0.36$ 像素，统计范围是整条轨迹。
+
+\textbf{进入 3DGS 后，哪些量一直使用？}本次从头训练时，稀疏点的位置、颜色和邻域间距分别决定高斯的初始中心、初始颜色和初始尺度。之后图像损失可以推动中心移动，也可以通过密度控制克隆、分裂或删除高斯。损失中没有要求中心贴回原始稀疏点的惩罚项，点 5057 也不保证始终对应某个高斯。相机内外参则保持固定，每次渲染都用它们确定观察方式，再与该训练视角的校正照片比较。
+
+\subsection{从原图运行稀疏重建}
+本次用 COLMAP 3.7、官方仓库提交 \texttt{54c035f} 和一张 B300。以下命令从仓库根目录依次运行，使用空的场景和输出目录。
+\begingroup\small
+\begin{verbatim}
+conda activate 3dgs
+export QT_QPA_PLATFORM=offscreen OMP_NUM_THREADS=12
+d=data/sceaux
+m=output/sceaux
+mkdir -p "$d"/{raw,sfm}
+python -m zipfile -e data/SceauxCastle.zip "$d"
+cp "$d"/ImageDataset*/images/*.JPG "$d/raw/"
+colmap feature_extractor --database_path "$d/db" \
+  --image_path "$d/raw" --ImageReader.single_camera 1 \
+  --ImageReader.camera_model SIMPLE_RADIAL \
+  --SiftExtraction.use_gpu 0 --SiftExtraction.num_threads 12 \
+  --SiftExtraction.max_image_size 1800
+colmap exhaustive_matcher --database_path "$d/db" \
+  --SiftMatching.use_gpu 0 --SiftMatching.num_threads 12
+colmap mapper --database_path "$d/db" --image_path "$d/raw" \
+  --output_path "$d/sfm" --Mapper.num_threads 12
+colmap model_analyzer --path "$d/sfm/0"
+\end{verbatim}
+\endgroup
+
+同一台相机固定焦距拍摄时，可让所有图共享内参。无桌面环境下，offscreen 解决 Qt 显示问题，两处关闭 GPU 则让 SIFT 避开 OpenGL。这里的 1800 只限制提取特征时的长边。
+
+\subsection{用三组数检查重建}
+11 张照片有 $11\times10/2=55$ 对。这次每对都有几何内点，最少 79 个。随后全部 11 张注册到同一模型，得到 8748 个三维点。42079 次二维观测除以点数，得到平均轨迹长度 4.81，即一个点平均由近五张照片共同约束。平均重投影误差为 0.632 像素，衡量的是投回图像后与特征位置的偏差，不能据此推断真实尺寸精度。
+
+此前一段 21 秒竖屏视频按每秒 5 帧抽出 105 张，建图时找不到合适的初始图像对。如何区分匹配不足和初始化失败？在 SQLite 中对对应的数据库执行
+\begin{verbatim}
+SELECT COUNT(*), AVG(rows), MAX(rows) FROM matches;
+SELECT config, COUNT(*), MAX(rows)
+FROM two_view_geometries WHERE rows > 0 GROUP BY config;
+\end{verbatim}
+第一条统计图像对数、平均匹配数和最大匹配数。复查视频库，5460 对平均有 97.27 个匹配。第二条查到 1377 对属于配置 3，94 对属于配置 6。只查配置 2 会漏掉这 1471 对。几何内点存在，仍可能缺少可靠的三角化基线。应再检查相机标定、视差和运动模糊，现有统计无法确定失败原因。
+
+\subsection{把相机和图像一起去畸变}
+前面允许镜头有径向畸变。此版官方读取器只接受针孔模型。若只改相机类型，像素位置就和射线对不上。下面让 COLMAP 同时更新照片与内参，再按读取器的目录约定整理模型。
+\begingroup\small
+\begin{verbatim}
+colmap image_undistorter --image_path "$d/raw" \
+  --input_path "$d/sfm/0" --output_path "$d" \
+  --output_type COLMAP --max_image_size 960
+mkdir "$d/sparse/0"
+mv "$d"/sparse/*.bin "$d/sparse/0/"
+export CUDA_VISIBLE_DEVICES=0
+python train.py -s "$d" -m "$m" --eval --disable_viewer \
+  --iterations 7000
+python render.py -m "$m" --skip_train
+python metrics.py -m "$m"
+cat "$m/results.json"
+\end{verbatim}
+\endgroup
+本例去畸变后为 $960\times708$。训练日志中初始化数量为 8748，与稀疏点数相符。按文件名排序，从下标 0 起每隔 8 张留一张，余下 9 张用于优化。测试照片也参加了 SfM，因而评估的是已知位姿、共享稀疏重建条件下的视角合成。去掉 \texttt{--eval} 会使这里的测试集为空。
+
+\subsection{重载模型后，哪一张最难？}
+第 7000 步保存的 \path{point_cloud/iteration_7000/point_cloud.ply} 含 329928 个高斯。渲染器重新加载该文件，按顺序写出 \path{test/ours_7000/gt} 与 \path{renders} 下的同名 PNG。用 \path{per_view.json} 逐图核对，再与 \path{results.json} 的均值比较。
+
+\begin{center}\small
+\begin{tabular}{llrrr}\toprule
+照片 & 输出编号 & PSNR (dB) & SSIM & LPIPS\\\midrule
+100\_7100.JPG & 00000 & 8.47 & 0.6598 & 0.3381\\
+100\_7108.JPG & 00001 & 17.77 & 0.8258 & 0.2129\\\midrule
+两图均值 & & 13.12 & 0.7428 & 0.2755\\\bottomrule
+\end{tabular}
+\end{center}
+第一张位于拍摄轨迹的一端。实拍左上角有大片深色树冠，渲染却露出明亮的天空和屋顶。即使窗户大致对齐，这片区域也会显著拉高像素均方误差。第二张夹在两个训练视角之间，立面更接近实拍，但右上方凭空出现了枝叶。可以先遮住画面边缘再看建筑，体会主体结构和前景遮挡的难度差异。
+
+训练日志末次抽查训练视角的 PSNR 约为 38.30 dB，远高于留出视角。日志中的测试值约为 13.14 dB，最终报告采用保存为 PNG 后重新评估的 13.12 dB。这次验证了完整流程。仅凭两张测试图无法评价算法在其他场景中的表现。
+\noindent 回看第~\ref{sec:multiview-learning}~节的深度歧义。城堡训练从 8748 个点得到 329928 个高斯，这个数量记录了模型容量的变化，不能当作新三角化出的可靠三维点数。第~\ref{sec:learnable-tensors}~节给出了每个高斯保存的参数，第~\ref{sec:castle-loop}~节展示了这些参数怎样由照片更新。
+\subsection{为什么实拍左下角有行人，渲染图里却没有？}
+把 \texttt{100\_7100.JPG} 和下一张训练照片 \texttt{100\_7101.JPG} 放在一起看。第一张左下角，台阶旁有一位行人。其余照片里没有看到他稳定地站在相同位置。要理解这件事，先区分两次使用照片的方式。
+
+在 SfM 阶段，第一张照片参与求解相机位姿。城堡窗框能在多张图中匹配，单张照片里的人影却很难提供可靠的多视角三角化约束。我在去畸变后的 \texttt{images.bin} 中检查了图像 4。在覆盖行人的近似矩形 $85\le u\le113,\ 573\le v\le631$ 内，与三维点关联的二维观测数为 0。这个结果只描述该帧的稀疏观测，不能据此断定最终画面该区域没有高斯。
+
+在 3DGS 阶段，第一张是测试图。渲染时给模型这台相机的参数，等它画完才拿实拍图评分。少画了这位行人会影响测试分数，却不会产生训练梯度要求模型把他补回来。
+
+经典 3DGS 用一套静态高斯解释多张照片，没有自动识别并删除行人的步骤。若一个人站着不动，在多个训练视角都清晰可见，也可能被重建。若他在不同训练照片中移动，模型还可能留下半透明残影。仅凭渲染图中人物消失，无法断言算法会自动去除动态物体。
+
+\subsection{复现环境中的三个问题}
+\begin{itemize}
+\item B300 的计算能力是 10.3。本机 PyTorch 2.10 的 CUDA 版本为 12.9，使用系统 nvcc 13.1 编译扩展时主版本检查失败。本次用 nvcc 12.8 生成同一主架构的 sm\_100 代码。在已装好构建依赖的环境中，分别进入光栅器、simple-knn 和 fused-ssim 的子模块目录执行
+\begin{verbatim}
+export CUDA_HOME=/path/to/cuda-12.8
+export TORCH_CUDA_ARCH_LIST="10.0"
+python -m pip install . --no-build-isolation
+\end{verbatim}
+\item 服务器下载不稳定时，在本地下载后传输，并对比两端的 SHA-256。LPIPS 用到 VGG16 主干和额外的感知距离权重。即使已有前者，仍需确认 Torch Hub 的 checkpoints 目录里也有 \texttt{vgg.pth}。
+\item 旧实验中 PIL 不接受有符号的三通道字节数组。颜色范围为 0 到 255 时，用 \texttt{np.uint8} 转换。这一改动在另一条图像读取分支，城堡实验走 COLMAP 分支。
+\end{itemize}
+
+\clearpage
+\section{从一个稀疏点到一幅图：用城堡模型复算两次转换}
+\label{sec:castle-init-render}
+先分开看两个时刻。第一次启动训练时，输入是稀疏点云，输出是一批有体积、有颜色、可优化的高斯。训练结束后，输入是保存的高斯和目标相机，输出是一张图片。中间隔着 7000 步优化。下面用同一投影位置附近的像素串起两次计算，但不假设训练后还能找到原来的那一行。
+
+\subsection{第一次转换：点 5057 怎样变成一个高斯？}
+从 \path{sparse/0/points3D.bin} 查出点 5057。它有位置和颜色，尚无形状、旋转和不透明度。官方实现首次读入时通过 \path{points3D.ply} 取得位置与颜色。以下按 \texttt{create\_from\_pcd} 的顺序计算，保留几位小数便于核对。
+
+\textbf{第一步，复制中心。}用世界坐标 $\boldsymbol\mu=(-3.83673,-2.17616,12.20997)^\mathsf T$ 作为初值。此时还没有选择训练相机。换相机时，这个世界坐标保持不变，只改变观察它的方式。
+
+\textbf{第二步，估计大小。}排除自己，按三维欧氏距离查最近的三个稀疏点。在原始模型中重算得到
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}\toprule
+邻点 ID & 3134 & 15 & 14\\\midrule
+到点 5057 的距离 & 0.032878 & 0.046476 & 0.054186\\\bottomrule
+\end{tabular}
+\end{center}
+三条轴都取距离的均方根，数值下限作用在平方距离上：
+\[
+ s_0=\sqrt{\max\left(10^{-7},\frac{d_1^2+d_2^2+d_3^2}{3}\right)}
+ \approx0.045376,\qquad \ell_0=\ln s_0\approx-3.09277 .
+\]
+这些距离与点云使用同一尺度。邻点越远，初始核就越宽，有助于覆盖稀疏区域。每个点有自己的尺度，算法没有给整个场景指定一个固定半径。
+
+\textbf{第三步，给出方向和形状。}初始四元数为 $(1,0,0,0)$，所以 $R_g=I$。把尺度还原后，
+\[
+ \Sigma=R_g\operatorname{diag}(s_0^2,s_0^2,s_0^2)R_g^\mathsf T
+ \approx0.002059\,I_3 .
+\]
+初始等值面是球面，转动它不会改变形状。训练中三个尺度可以独立变化，球面逐渐变成椭球面，旋转才开始影响长轴朝向。
+
+\textbf{第四步，初始化颜色。}把 $(117,122,149)$ 除以 255 得到 $\mathbf c$。取 $C_0=1/\sqrt{4\pi}$，零阶系数为
+\[
+ \mathbf b_0=(\mathbf c-0.5)/C_0
+ \approx(-0.14597,-0.07646,0.29888).
+\]
+其余 15 组 RGB 系数全为零。代回着色公式 $0.5+C_0\mathbf b_0$ 恰好还原原始颜色。负的球谐系数完全合理，初始颜色也不依赖视角。
+
+\textbf{第五步，初始化不透明度。}令 $o=0.1$。实际存入张量的是 $a=\ln(0.1/0.9)\approx-2.19722$。这个量控制核中心的覆盖强度，离开中心还要乘二维核值。即使高斯颜色等于原始点颜色，单个半透明高斯在黑背景上也不会直接画出同样亮的像素。
+
+\begin{verbatim}
+xyz, rgb = read_sparse_cloud()          # [N,3], RGB in [0,1]
+d2 = mean_squared_distance_to_3_neighbors(xyz)
+log_s = repeat_xyz(log(sqrt(maximum(d2, 1e-7))))
+q = repeat_rows([1, 0, 0, 0], N)
+a = full((N, 1), log(0.1 / 0.9))
+dc = ((rgb - 0.5) / C0).reshape(N, 1, 3)
+rest = zeros((N, 15, 3))
+G = make_trainable(xyz, log_s, q, a, dc, rest)
+\end{verbatim}
+这段伪代码同时处理所有点。每个点在六个张量中占用同一行，一共得到 8748 个初始高斯。后续训练见第~\ref{sec:castle-loop}~节。
+
+\subsection{第二次转换：给定相机，怎样从保存的模型画出一张图？}
+\textbf{准备模型。}读入第 7000 步的 \path{point_cloud/iteration_7000/point_cloud.ply}，恢复 329928 行属性。位置直接使用，对数尺度取指数，旋转四元数归一化，不透明度过 sigmoid，颜色按当前视线求球谐值。若从官方 PLY 自行读数，还要按通道重排高阶系数。只取点的位置与颜色会丢掉形状和遮挡所需的信息。
+
+\textbf{指定视角。}给出输出宽高、相机内参和在同一重建坐标系中的相机位姿。用第一个测试相机为例，画幅为 $960\times708$，焦距约为 $(968.556,968.740)$ 像素，主点为 $(480,354)$。官方导出的 \path{cameras.json} 保存相机中心 $C_w$ 和相机到世界的旋转 $R_{wc}$。若使用列向量，先转换为
+\[
+ R_{cw}=R_{wc}^\mathsf T,\qquad t_{cw}=-R_{cw}C_w,\qquad
+ \mu_c=R_{cw}(\mu_w-C_w).
+\]
+若手里已经是 COLMAP 的世界到相机外参，可直接用 $R_{cw}\mu_w+t_{cw}$。对一个全新视角，只要选好与场景一致的相机位置、朝向与镜头参数，就能渲染。保持位置和朝向不变、只改焦距，相当于改变视场。在世界坐标里移动相机才会产生近远物体相对移动的视差。
+
+\textbf{把可见高斯投到屏幕上。}中心投到 $\mathbf m_i=\pi(\mu_{c,i})$。把协方差旋转到相机系，再用投影的局部雅可比估计椭圆。此处还采用本次光栅器的像素滤波：
+\[
+ S_i=J_i R_{cw}\Sigma_i R_{cw}^{\mathsf T}J_i^{\mathsf T}+0.3I_2,
+ \qquad d_i=\frac{\mu_{w,i}-C_w}{\|\mu_{w,i}-C_w\|}.
+\]
+方向 $d_i$ 用于计算当前颜色 $\mathbf c_i$。相机平移后，中心、椭圆、可见性和观察方向都可能改变。图元的已学习参数在整个过程中保持固定。
+
+\textbf{逐像素合成。}对每个像素 $p$，按相机深度从近到远遍历相交图元。令 $T=1$，像素颜色从零开始。每一层执行
+\begin{align*}
+ \alpha_i&=\min\left(0.99,\ o_i\exp[-(p-\mathbf m_i)^\mathsf T
+ S_i^{-1}(p-\mathbf m_i)/2]\right),\\
+ w_i&=T\alpha_i,\qquad \mathbf C\leftarrow\mathbf C+w_i\mathbf c_i,
+ \qquad T\leftarrow T(1-\alpha_i).
+\end{align*}
+最后加 $T\mathbf c_{\rm bg}$。本次背景为黑色。实现跳过 $\alpha_i<1/255$ 的项，并在下一次透射率将低于 $10^{-4}$ 时提前结束。第~\ref{sec:render-pixel}~节的分块方法让相邻像素共享候选列表。
+
+\begin{verbatim}
+G = load_trained_ply("point_cloud.ply", sh_degree=3)
+with no_grad():
+    for camera in target_cameras:
+        image = render(G, camera, background=(0, 0, 0))
+        save_png(clamp(image, 0, 1))
+\end{verbatim}
+这是独立渲染的伪代码。一次加载后可以换许多台相机。训练循环在渲染之后接损失和反向传播，这里直接保存图片。官方评估脚本还读取了对应实拍图，是为了另存真值并打分。
+
+\subsection{复算像素 $(400,203)$，与官方 PNG 对照}
+前文点 5057 的投影坐标约为 $(400.441,202.856)$。这里选附近的数组像素，横坐标 400、纵坐标 203，即 \texttt{image[203,400]}。COLMAP 以左上角像素中心为 $(0.5,0.5)$，本次 CUDA 光栅器按整数索引计算中心。复算时把连续投影坐标减去半个像素，等效主点为 $(479.5,353.5)$。不要把这个偏移再写回标定文件。
+
+在 CPU 上读取训练后的 PLY，逐个检查所有高斯，按上述公式计算这个像素。下面是通过筛选后最靠前的三项，行号从零开始，与 COLMAP 的点 ID 无关。
+\begin{center}\small
+\begin{tabular}{@{}rrrrr@{}}\toprule
+PLY 行号 & 相机深度 & $\alpha_i$ & 进入前的 $T$ & 实际权重 $w_i$\\\midrule
+35977 & 3.3110 & 0.02903 & 1.00000 & 0.02903\\
+46345 & 3.7909 & 0.03718 & 0.97097 & 0.03610\\
+303482 & 10.5260 & 0.01199 & 0.93487 & 0.01121\\\bottomrule
+\end{tabular}
+\end{center}
+第二项的权重可手算为 $(1-0.02903)\times0.03718\approx0.03610$。复算中共有 94 项参与累加，最终剩余透射率约为 $0.000279$。得到
+\[
+ \mathbf C\approx(0.407741,0.397941,0.424659)
+ \ \xrightarrow{\times255\ \text{并四舍五入}}\ (104,101,108).
+\]
+\begin{center}\small
+\begin{tabular}{@{}lr@{}}\toprule
+对照来源 & RGB\\\midrule
+初始化前，稀疏点 5057 自身颜色 & $(117,122,149)$\\
+独立 CPU 合成 & $(104,101,108)$\\
+官方 \path{renders/00000.png} & $(104,101,108)$\\
+对应实拍 \path{gt/00000.png} & $(103,109,121)$\\\bottomrule
+\end{tabular}
+\end{center}
+中间两行相同，验证了这个像素的复算结果。最后一行仍有差异，说明图像合成与真实观测之间存在误差。第一行只记录初始化时的点颜色，无法据此认定第 5057 个点训练后贡献了多少颜色。
+
+配套脚本为 \path{scripts/verify_castle_pixel.py}。它依赖本次实验保存的原始模型、相机文件与渲染图。在官方仓库根目录用 3DGS 环境的 Python 从标准输入执行脚本。脚本针对这台居中针孔相机，按双精度计算，省略 CUDA 的分块剔除。94 是这次 CPU 复算的贡献项数，未直接测量 CUDA 内核的计数。此处核验的是单个像素，其他位置尤其是覆盖边界可能有舍入或裁剪差异。
+
 \takeaway{先用小实验验证你理解的公式，再用大系统验证方法。把“数值公式正确”“实现运行成功”“重建质量良好”当作三个不同层级的检查。}
 \par\medskip\noindent\textbf{自测}\quad
 为什么只拟合二维中心的实验不能证明三维几何恢复正确？如果有限差分跨过一次排序交换，会发生什么？
@@ -479,12 +979,111 @@ bash scripts/build.sh
 \texttt{cuda\_rasterizer/backward.cu} & 每个连续计算步骤怎样反向传播？\\\bottomrule
 \end{tabular}\end{center}
 最后两项属于光栅器仓库。本书核对了官方项目页和公开代码中的参数激活、协方差投影、球谐方向等基础逻辑。当前主分支可能已经包含后续改进；若你的实验目标是严格复现 2023 年论文，必须选用相应版本并排除新增功能。源码及数据的许可由各自项目决定，本仓库未复制第三方实现或论文插图。
+\subsection{数据预处理：COLMAP 的三步}
+COLMAP\cite{schonberger2016} 是通用 SfM/MVS 工具，3DGS 只用其 SfM 部分。命令行分三步。先用 \texttt{feature\_extractor} 提取 SIFT 特征，再用 \texttt{exhaustive\_matcher} 两两匹配，最后运行 \texttt{mapper}（增量式 SfM：三角化 + 束调整）。第~\ref{sec:castle-io}~节的输入是 \texttt{raw/} 目录，建图输出是 \texttt{sfm/0/} 下的 \texttt{cameras.bin}、\texttt{images.bin}、\texttt{points3D.bin}；若模型带畸变，还要按第 9 章同步校正照片和内参。整理好后，位姿喂给相机、点云喂给 \texttt{create\_from\_pcd}。COLMAP 对纹理、反光与重叠度敏感：拍摄时应环绕物体、保证相邻照片充分重叠，否则匹配或位姿会失败。
+
+\subsection{数据怎样装载：三层结构与训练样本}
+官方代码不借助 PyTorch 的 \texttt{DataLoader}：\texttt{scene.getTrainCameras()} 返回 \texttt{Camera} 对象列表，训练循环每轮随机取出一个当作样本。从磁盘到样本经过三层结构——\texttt{CameraInfo}（读 transforms 或 COLMAP 时的中间产物，纯 NumPy）、\texttt{SceneInfo}（场景级信息：点云、相机列表、归一化半径）、\texttt{Camera}（上 GPU 的 \texttt{nn.Module}，即真正的训练样本）。
+
+相机对象的核心字段包括 \texttt{original\_image}（真实图像，计算损失）、\texttt{world\_\allowbreak view\_\allowbreak transform}（外参，世界到相机）、\texttt{projection\_matrix} 与 \texttt{full\_proj\_transform}（内参投影与两步合成的变换）、\texttt{camera\_center}（相机中心）。外参与相机中心信息冗余——\texttt{camera\_center} 正是 \texttt{world\_view\_transform.inverse()[3,:3]}，即 $-R^{\mathsf T}t$——但分工不同：投影需要完整 $4\times4$ 矩阵，球谐着色只需一个位置点来算视线方向 $\mathbf d=\operatorname{normalize}(\boldsymbol\mu-\mathbf c_{\mathrm{cam}})$。投影拿矩阵、着色拿位置点，各取所需，也省去每帧对大量高斯重复求逆。
+
+\subsection{点云怎样变成高斯：create\_from\_pcd}
+\texttt{Scene} 构造时调用 \texttt{gaussians.create\_from\_pcd}，把稀疏点云逐点初始化为可学习参数：位置直接取点云坐标；颜色经 \texttt{RGB2SH} 转成零阶球谐（即 $(c-0.5)/C_0$）；三个轴的初始尺度均取最近三个邻点距离的均方根（\texttt{distCUDA2} 后开方再取对数）；旋转用单位四元数；不透明度初值为 0.1。五类属性中的球谐系数分成零阶和高阶两组，共六个张量，随后包成 \texttt{nn.Parameter} 参与梯度下降。用 SfM 点云而非随机点作起点，是因为它已提供稀疏表面线索，训练起点更接近真实几何——这正是第 7 章初始化一节的代码落点。
+
+\section{从逐场景优化到前馈式 3DGS}
+\label{sec:feedforward}
+第 9 章训练完城堡后，可以把相机移到新的位置，直接渲染一张城堡照片。现在换一个问题：给你几张汽车的照片，之前保存的城堡高斯能直接用来渲染这辆汽车吗？
+
+这里有两个容易混淆的任务。\textbf{换视角}时，场景相同，换一台相机就能渲染。\textbf{换场景}时，需要先得到描述新场景的高斯。前馈式重建（feed-forward reconstruction）关注的是第二个任务。它把从输入照片估计高斯的过程交给预先训练的网络。
+
+\subsection{沿着损失函数找出谁在学习}
+把一组高斯记为 $\mathcal G$，把相机内外参合记为 $C$，把第 5 章的渲染器记为 $\mathcal R$。无论高斯怎样得到，生成目标视角图片时都可以使用同一个表达式
+\[
+ \widehat I_k=\mathcal R(\mathcal G,C_k).
+\]
+\textbf{逐场景优化。}在城堡实验里，先用 COLMAP 初始化 $\mathcal G$，再让渲染图接近训练照片。对当前场景，优化目标为
+\[
+ \mathcal G^*=\arg\min_{\mathcal G}
+ \sum_{k\in\mathcal T}\mathcal L\bigl(\mathcal R(\mathcal G,C_k),I_k\bigr).
+\]
+这里省略了增删高斯的离散步骤。Adam 直接修改第 7 章的六组高斯参数。换成汽车照片时，需要为汽车重新建立并优化一套高斯。
+
+\textbf{前馈式重建。}设 $X_s$ 为场景 $s$ 的输入照片及模型需要的相机信息。让网络 $F_\theta$ 预测 $\mathcal G_s=F_\theta(X_s)$。训练时从同一场景取另外的目标视角 $k$，把预测高斯渲染到这些视角，再比较实拍照片。跨场景共享的网络权重由下面的目标学习：
+\[
+ \theta^*=\arg\min_\theta\sum_s\sum_{k\in\mathcal T_s}
+ \mathcal L\bigl(\mathcal R(F_\theta(X_s),C_{s,k}),I_{s,k}\bigr).
+\]
+此时高斯仍然参与反向传播。损失先对预测的高斯属性求导，再通过预测网络传回权重：
+\[
+ \nabla_\theta\mathcal L=
+ \left(\frac{\partial F_\theta(X_s)}{\partial\theta}\right)^{\mathsf T}
+ \nabla_{\mathcal G_s}\mathcal L.
+\]
+因此，判断一个实现更新谁，最直接的办法是看传给优化器的参数。前馈模型训练时仍需要反向传播。模型训练好后，对新场景执行一次网络前向计算即可预测高斯，随后可以反复换相机渲染。
+
+\subsection{用伪代码对照训练和推理}
+下面三段伪代码共用渲染器。第一段省略密度控制，第二段使用一个目标视角示意监督方式。实际方法也可以引入感知损失或深度监督。
+\begingroup\small
+\begin{verbatim}
+# A. Optimize one scene
+G = init_from_colmap(points)
+opt = Adam(G.parameters())
+for step in range(steps):
+    cam, gt = sample_training_view()
+    opt.zero_grad()
+    loss = image_loss(render(G, cam), gt)
+    loss.backward()
+    opt.step()
+
+# B. Train a predictor across scenes
+opt = Adam(model.parameters())
+for scene in training_stream:
+    inputs, target_cam, gt = sample_views(scene)
+    opt.zero_grad()
+    G = model(inputs)
+    loss = image_loss(render(G, target_cam), gt)
+    loss.backward()
+    opt.step()
+
+# C. Predict once, render many views
+model.eval()
+with no_grad():
+    G = model(new_scene_inputs)
+    for cam in camera_path:
+        image = render(G, cam)
+        save(image)
+\end{verbatim}
+\endgroup
+注意最后一段中 \texttt{model} 位于相机循环外。如果要沿同一场景的相机轨迹生成 100 帧，可以复用一次预测的高斯，调用 100 次渲染器。比较方法耗时时，应分别报告获得场景表示的时间与渲染一帧的时间。
+
+\subsection{固定的网络权重怎样输出不同数量的高斯？}
+一种常见设计让每个输入像素预测一个高斯。网络可以先预测像素的深度，再用已知相机把它放回三维空间。设像素齐次坐标为 $\tilde p=(u,v,1)^\mathsf T$，预测的 $z$ 是相机坐标系的光轴深度，外参约定为 $X_c=RX_w+t$，那么
+\[
+ X_c=zK^{-1}\tilde p,\qquad
+ \boldsymbol\mu_w=R^\mathsf T(X_c-t).
+\]
+这恰好把第 4 章投影的方向倒过来。照片提供射线方向，网络估计深度，二者一起确定中心。其他输出可描述尺度、旋转、不透明度和球谐系数。多个输入视角提供的高斯需要统一到同一坐标系。
+
+做一个数量练习。假设 4 张 $256\times256$ 图片，每个像素产生一个高斯，解码后采用第 7 章的 59 个属性标量，忽略批次维度。整理后的输出形状为
+\[
+ [4,256,256,59]\ \longrightarrow\ [262144,59].
+\]
+若模型支持可变视角数，改成 2 张同分辨率图片就得到 131072 行。网络在像素之间共享权重，输出行数改变时，网络权重数量可以保持不变。第 7 章的增删高斯则直接改变了交给 Adam 的场景参数量。二者都能改变高斯数量，改变的是不同对象。
+
+\subsection{读前馈论文时先查哪些条件？}
+\begin{itemize}
+\item \textbf{输入有几张图？}单图方法如 \href{https://arxiv.org/abs/2312.13150}{Splatter Image} 需要更多依靠训练中学到的先验。图像对方法如 \href{https://arxiv.org/abs/2312.12337}{pixelSplat} 可以利用跨视角信息。多视角方法如 \href{https://arxiv.org/abs/2403.14627}{MVSplat} 通过代价体比较不同深度假设下的特征一致性。
+\item \textbf{相机信息从哪里来？}有些模型要求已知相机内外参，可由 COLMAP 或其他途径提供。另一些方法如 \href{https://arxiv.org/abs/2410.24207}{NoPoSplat} 研究从无已知相对位姿的照片预测统一坐标系中的高斯。输入照片的位姿要求与渲染时指定目标相机是两个问题。
+\item \textbf{测试时还会更新参数吗？}有些流程先由网络预测高斯，再针对新场景微调。比较质量与速度时，要把这部分时间计入重建成本，并说明用了哪些照片。第 9 章的城堡分数来自逐场景优化，本节的前馈例子仅说明原理。
+\end{itemize}
+\takeaway{表示决定场景用什么保存，重建方法决定怎样得到它，渲染器决定给定相机后怎样生成图片。读论文时沿着这三步走，再检查优化器究竟更新哪一组参数。}
+
 \section{分层参考路线}
 \textbf{第一层：核心必读。}3DGS 原论文\cite{kerbl2023}对应全书主线；EWA Splatting\cite{zwicker2002}对应局部投影、椭圆核与滤波；NeRF\cite{mildenhall2020nerf}对应辐射场和透射率合成。读完三篇，你应能解释两类渲染路径的相似处和区别。
 
 \textbf{第二层：补齐基础。}Hartley 与 Zisserman\cite{hartley2004}适合系统学习多视图几何；COLMAP 的 SfM 论文\cite{schonberger2016}帮助理解照片如何变成相机与点云。Porter 与 Duff\cite{porter1984}提供图像 alpha 合成的经典背景；SSIM\cite{wang2004}、LPIPS\cite{zhang2018}与 Adam\cite{kingma2015}分别补齐评价与优化知识。
 
-\textbf{第三层：带着问题读扩展。}如果疑问是“拉近、拉远后为什么会锯齿或变粗”，阅读 Mip-Splatting\cite{yu2024mip}；如果疑问是“怎样更好地提取表面”，阅读 2D Gaussian Splatting\cite{huang2024}。它们改变了部分模型或渲染假设，不只是更换训练超参数。这一层只作方向导航，本稿不声称覆盖截至 2026 年的全部最新工作。
+\textbf{第三层：带着问题读扩展。}如果疑问是“拉近、拉远后为什么会锯齿或变粗”，阅读 Mip-Splatting\cite{yu2024mip}；如果疑问是“怎样更好地提取表面”，阅读 2D Gaussian Splatting\cite{huang2024}。它们改变了部分模型或渲染假设，不只是更换训练超参数。下面三章选取代表性论文，按可检验的问题展开。
 \section{建议的四周节奏}
 第 1 周读第 1--3 章，每天手画一个相机或椭球例子，保证能解释每个参数。第 2 周读第 4--6 章，独立手算投影与两层透明合成，并运行前两个实验。第 3 周读第 7--9 章，修改二维拟合初值，观察梯度和收敛，再读官方训练入口。第 4 周读原始论文，对照代码做个人笔记；有合适 GPU 时再开展一个小型真实场景实验。
 
@@ -495,6 +1094,422 @@ bash scripts/build.sh
 矩阵乘法先查形状；数值先查单位；相机先查方向；渲染先查背景权重；性能先查测量条件。这五条不能代替完整验证，但能迅速捕捉大量初学错误。
 
 \clearpage
+
+\chapter{2023 年后的投影、几何与优化}
+\label{ch:survey-render}
+把第 9 章的城堡模型交给三个人。摄影师拉近画面，发现屋瓦在闪。测绘人员要量窗户到墙面的距离，发现深度图上有多层表面。工程师要求把模型放进手机，问能否把三十多万个高斯减到五万个。这三个问题即使出现在同一个模型上，也需要不同的实验。
+
+本章和接下来的两章以 2023 年原论文\cite{kerbl2023}为起点，选读截至 2026 年 12 月能核对到的代表性研究。按被改变的假设组织材料。正文中注明表号的数据来自相应论文，表号按书末链接版本。算例与实验设计用于解释方法。只有第 9 章注明的城堡数据来自本书实跑。不同论文即使用同名数据集，也可能采用不同分辨率、场景子集和评估代码。
+
+\section{先给原始流程标出可以改动的地方}
+记 $X$ 为照片，$C$ 为相机，$\mathcal G$ 为高斯集合。读一篇新论文时，先在纸上写下
+\[
+ (X,C)\ \longrightarrow\ \mathcal G
+ \ \xrightarrow{\text{投影、排序、合成}}\quad
+ (\widehat I,\widehat D,\widehat F).
+\]
+$\widehat I$ 是颜色，$\widehat D$ 和 $\widehat F$ 分别表示可选的深度与特征。然后圈出论文修改的量。下面每行给出一个可以实际检查的问题。
+
+\begin{center}\small
+\begin{tabular}{@{}p{28mm}p{60mm}p{60mm}@{}}\toprule
+方向 & 想回答的问题 & 代表工作与检验方法\\\midrule
+采样与相机 & 焦距、采样率或镜头变了，投影还准吗？ & Mip-Splatting、3DGUT。改变尺度，分区看图像边缘。\\
+几何与表面 & 颜色对了，深度和法线也对吗？ & 2DGS。与扫描表面双向比较。\\
+优化与增密 & 窗框缺细节，梯度为何没有触发分裂？ & AbsGS、3DGS-MCMC。记录每次增删和误差变化。\\
+效率与压缩 & 相同质量下，能少训练几分钟、少存多少字节？ & Faster-GS、LightGaussian。分开报告时间、显存、文件大小。\\
+稀疏与前馈 & 只有一两张照片，或者没有相对位姿怎么办？ & MVSplat、NoPoSplat、SHARP。按重叠率和基线分组。\\
+预算控制 & 网络能否只用指定数量的高斯？ & EcoSplat。固定数量再比质量。\\
+动态与时间 & 相机在走、物体也在动，如何合成两帧之间的时刻？ & 4D-GS、RetimeGS。留出相机或留出时间。\\
+定位与地图 & 相机未知时能否反过来用地图求位姿？ & SplaTAM、位姿精修。测轨迹与重定位误差。\\
+大场景与语义 & 城市能否按需加载，画面中的物体能否用语言查找？ & CityGaussian、语言高斯。测切换开销和分割精度。\\\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{时间线怎样读？}2024 年的一批工作直接拆解了经典系统的投影、表面、增密和稀疏输入问题。2025 年的 3DGUT、NoPoSplat 和 SHARP 分别放宽了对镜头、相对位姿和照片数量的要求。到 2026 年，本文选取的 CVPR 工作进一步追问：给定高斯预算还能画多好？相同优化质量究竟能省多少时间？视频中间时刻和相机初值不可靠时会发生什么？这些方向有重叠，年份表示代表作出现或发表时间。
+
+\section{Mip-Splatting：为什么一放大窗框就散开？}
+\subsection{训练视角本身限制了能分辨的细节}
+回到第 4 章。一个正对相机的微小结构，实际宽度为 $s$，深度为 $Z$，在图上大约跨越 $f s/Z$ 个像素。假设 $f=1000$ 像素，$Z=10$ 米，1 厘米只投出 1 个像素。若所有训练照片都在这个距离之外，模型很难从图像判断这个像素内究竟是一条细线还是几颗孤立的小点。
+
+经典实现给二维协方差加上固定的对角项，小到几乎看不见的高斯也能在训练图中留下痕迹。模型可能依靠这种屏幕上的扩张填满缝隙。当相机靠近，三个原先挤在一起的中心分开了，固定像素宽度的补偿却没有随物体一起放大。远看连续的窗框，近看就露出间隙。往远处看时还会遇到另一个问题：许多细节挤进一个像素，若只在中心采样，平移一点就可能改变颜色。
+
+\subsection{为什么同时改三维和二维？}
+Mip-Splatting\cite{yu2024mip} 把两个问题分开处理。
+\begin{enumerate}
+\item \textbf{三维平滑。}对每个高斯，找训练相机中能以最高空间采样率看到它的视角。忽略倾角时，采样率可粗略理解为 $f/Z$。按这个局部上限设置三维平滑尺度，限制训练照片无法分辨的高频结构。不同深度、不同覆盖条件下的点得到不同的限制。
+\item \textbf{二维像素滤波。}投影之后，一个像素有面积。用高斯近似像素的方框滤波，并在扩大覆盖时补偿振幅。这样，细枝变细时，积分贡献也能随覆盖面积变化。
+\end{enumerate}
+可以自己推一次振幅补偿。二维非归一化高斯核的积分为 $2\pi o\sqrt{\det\Sigma}$。若卷积后协方差变为 $\Sigma+B$，保持这个积分不变就得到
+\[
+ o'=o\sqrt{\frac{\det\Sigma}{\det(\Sigma+B)}}.
+\]
+取 $\Sigma=0.1I$、$B=0.3I$，二维行列式之比为 $1/16$，所以峰值应降到原来的 $1/4$。只扩张而不降峰值，单个核的积分会放大四倍。这个推导针对单个核，多个透明层合成还有透射率，不能直接推断整张图的总亮度。
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}\toprule
+Mip-NeRF 360，PSNR（dB） & $1\times$ & $2\times$ & $4\times$ & $8\times$\\\midrule
+原始 3DGS & 29.19 & 23.50 & 20.71 & 19.59\\
+3DGS 加 EWA & 29.30 & 25.90 & 23.70 & 22.81\\
+Mip-Splatting & 29.39 & 27.39 & 26.47 & 26.22\\\bottomrule
+\end{tabular}
+\end{center}
+数据来自论文表 3。作者用最小分辨率训练，提高测试采样率模拟放大。在训练尺度只相差 $0.20$ dB，到了八倍尺度相差 $6.63$ dB。若只跑常规同分辨率评估，容易错过这篇论文最重要的结果。滤波能抑制采样伪影，无法恢复所有相机都没见过的窗后物体。
+
+\section{3DGUT 与原生鱼眼：相机能否不先去畸变？}
+\subsection{一个雅可比何时不够}
+第 9 章先去畸变，是为了适配所用读取器与针孔投影。假如换成广角鱼眼镜头，边缘物体经过重采样可能被大幅拉伸。也可以直接对原图定义投影函数 $\pi$。随之而来的问题是，第 4 章只在中心处算一次 $J$，当高斯一端与另一端的局部放大率差很多时，局部导数难以代表整个椭球。
+
+3DGUT\cite{svGut} 采用无迹变换。直观上，在高斯中心及其周围选一组带权的代表点，使它们在三维中匹配原分布的均值和协方差。把每个点分别通过真正的镜头模型，再从结果估计二维均值和协方差。若 $y_j=\pi(x_j)$，其核心形式是
+\[
+ \bar y=\sum_j w^{(m)}_j y_j,\qquad
+ S=\sum_j w^{(c)}_j(y_j-\bar y)(y_j-\bar y)^\mathsf T .
+\]
+这些代表点只用来估计投影，训练参数表没有因为取样而增加几行。单个点的非线性投影可以精确计算，最后把弯曲的分布概括成一个椭圆仍有近似。论文还讨论了逐行曝光的卷帘快门和反射、折射需要的次级射线。能够改变射线路径与已经恢复正确的材料属性是两件事。
+
+\subsection{为什么改完镜头模型还会有漂浮物？}
+DirectFisheye-GS\cite{svFish} 报告，即便把鱼眼相机纳入原生投影，图像外围仍可能长出形状极端的高斯。设同一处墙角在相机 A 的边缘、在相机 B 的中央。A 的单张损失可能靠拉长高斯来下降，B 的观察却要求它紧贴墙面。作者用特征重叠关系组织跨视角联合优化，为同一片区域同时施加几何和光度约束。
+
+可以从原文检验收益和代价。3DGUT 表 2 在 Mip-NeRF 360 上列出总耗时，3DGS 为 2.88 毫秒，3DGUT 为 3.77 毫秒，其中预处理从 0.59 增至 1.34 毫秒。DirectFisheye-GS 表 5 保持原生鱼眼模型不变，加入跨视角优化后，Ruziniu 场景的 PSNR 从 23.77 升到 24.02，Coffee 从 27.19 升到 27.35。这里比较的是各自论文内部的对照，不能用前一张表的耗时代表后一方法。
+
+把这两项工作并排读很有用。3DGUT 让读者追问怎样计算投影。DirectFisheye-GS 进一步追问哪些照片应一起给参数提供监督。复现实验应至少设置三组：去畸变加针孔、原生投影加单视角采样、原生投影加联合优化。固定共同视场和像素掩码，另外报告原生方法多保留了多少有效视场。只裁掉最难的边缘也会让平均分上升。
+
+\section{2DGS：如果要的是表面，为什么还要改高斯？}
+\subsection{让两张颜色相同的图暴露几何差别}
+想象沿一条射线有两层颜色相同的半透明红色，分别位于 2 米和 4 米，前后有效不透明度都是 $0.5$。在黑背景上，红通道为 $0.5+0.5\times0.5=0.75$。把它们换成 3 米处一个不透明度为 $0.75$ 的红色面，中心像素完全一样。若把前一种配置的深度按可见权重归一化平均，结果是
+\[
+ \frac{0.5\times2+0.25\times4}{0.75}\approx2.67\ \text{米}.
+\]
+这条射线在 2.67 米处根本没有那两层中的任意一层。这解释了为什么好看的新视角和可靠的可测量表面需要分别验证。
+
+\subsection{把三维椭球改成三维空间中的二维圆盘}
+2DGS\cite{huang2024} 中的“二维”指图元自身有两个局部坐标。它仍位于三维世界，具有中心 $p$、切向量 $t_u,t_v$、尺度 $s_u,s_v$。盘上的点可以写成
+\[
+ P(u,v)=p+s_u u t_u+s_v v t_v.
+\]
+给定像素对应的射线 $r(\lambda)=o+\lambda d$，令 $n=t_u\times t_v$。从平面方程可以得到直观的求交形式
+\[
+ \lambda=\frac{n^\mathsf T(p-o)}{n^\mathsf T d}.
+\]
+再把交点变换回盘的局部坐标，用 $\exp[-(u^2+v^2)/2]$ 评估权重。论文采用透视正确的射线与图元求交，并处理掠射角下投影退化的问题。直接把 3DGS 的某个轴压得很薄，仍沿用中心处的一阶投影，不能保证得到相同的逐像素深度。
+
+两个正则项各管一件事。深度畸变损失按贡献权重惩罚同一射线上相距过远的交点，可概括为 $\sum_{i,j}w_iw_j|z_i-z_j|$。法线一致性让圆盘朝向与渲染深度图的局部几何相符。前者管表面有多厚，后者管不同面元朝向是否协调。通过多视角深度融合提取网格后，还要检查孔洞和多余薄层。
+
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}\toprule
+DTU 表面误差，越低越好 & 准确性方向 & 完整性方向 & 平均\\\midrule
+去掉法线一致性 & 1.35 & 1.13 & 1.24\\
+去掉深度畸变项 & 0.89 & 0.87 & 0.88\\
+改用期望深度 & 0.88 & 1.01 & 0.94\\
+完整配置 & 0.79 & 0.86 & 0.83\\\bottomrule
+\end{tabular}
+\end{center}
+论文表 5 的消融可以回答“哪些部分起作用”。从预测表面量到扫描表面，可以发现多出的漂浮物；反方向可以发现缺失。去掉法线项时两边都变差。另看表 1，3DGS 的平均距离为 1.96，2DGS 训练 15k 和 30k 步分别为 0.83 和 0.80。不能把整个差值归给圆盘表示，求交、损失和网格提取都在影响它。透明玻璃本来就可能有多个有效深度，强迫贡献集中于一层也有代价。
+
+\section{AbsGS 和 MCMC：应该在哪里增加高斯？}
+\subsection{AbsGS 找回一张图里抵消的信号}
+第~\ref{sec:screen-grad}~节对不同视角先取梯度长度再平均。再向前查一步：在一张图中，覆盖同一个高斯的所有像素早已把梯度加到了这个高斯上。设左右两侧像素对同一中心的梯度贡献分别为 $(3,1)$ 和 $(-3,1)$。普通统计先相加得 $(0,2)$，长度只有 2。AbsGS\cite{svAbs} 在像素贡献相加前对每个分量取绝对值，得到 $(6,2)$，长度为 $\sqrt{40}\approx6.32$。
+\[
+ D_{\rm ordinary}=\left\|\sum_p g_p\right\|_2,\qquad
+ D_{\rm abs}=\left\|\sum_p |g_p|\right\|_2 .
+\]
+前者适合回答整团往哪移动，后者能发现两侧都很想调整、却要求向相反方向移动的情形。想象一个大椭圆同时覆盖两根相邻栏杆，整体平移很难让两根都对齐，分开后就可能做到。
+
+\textbf{实现时最容易犯的错。}在训练循环里给已经聚合的 \texttt{.grad} 加绝对值，得到的是 $|\sum_p g_p|$。丢掉的像素信息已经找不回来。需要在光栅器反向累加时另外保存这个统计量，正常优化仍使用带符号梯度。若把 Adam 的梯度也全部取绝对值，移动方向就错了。
+
+论文表 1 中，Mip-NeRF 360 上作者标记为 3D-GS* 的基线为 27.36 dB、760 MB，AbsGS-0008 为 27.41 dB、450 MB。这里的 Mem 列不等于训练峰值显存。这个配置的价值更多体现在以更少存储保留质量。更换梯度统计会改变数值分布，照抄原阈值可能过度分裂，尤其要检查树叶、反光与运动物体。
+
+\subsection{3DGS-MCMC 让无效高斯换个位置再试}
+若初始化没有在窗檐附近落点，梯度会从哪里来？一个离目标很远、在相关像素处权重几乎为零的高斯，往往连朝哪个方向走都很难从当前损失判断。Kheradmand 等人\cite{svMcmc} 从随机采样的角度重新解释训练。可将低损失配置理解为更可能的状态，用下式记住其移动规律：
+\[
+ \mu\leftarrow\mu-\eta\,\text{梯度更新方向}
+                  +\text{与形状和不透明度有关的随机扰动}.
+\]
+这是理解算法的示意式。实际方法让稳定、较不透明的高斯较少受扰动，让低贡献高斯有机会离开差的位置。对近乎失效的高斯，选择活跃高斯所在区域重新安置，并调整相关尺度和不透明度，减小复制瞬间的渲染突变。数量可以逐步增长到指定上限。
+
+为什么不能照抄一个不透明度为 $0.6$ 的高斯？两份重合后中心覆盖变成 $1-(1-0.6)^2=0.84$。若只要求中心覆盖保持 $0.6$，两份应各取 $1-\sqrt{0.4}\approx0.368$。离开中心后核值还会变化，所以论文还需处理尺度。这个小算例只能解释中心条件。
+
+论文表 3 在 Mip-NeRF 360、随机初始化下报告：原始 3DGS 为 27.89 dB，作者方法去掉噪声为 27.41 dB，对所有参数加噪声为 29.11 dB，完整方法为 29.72 dB。可见扰动加在哪里很重要。随机初始化实验仍有相机信息，取消稀疏点初始化并不自动解决位姿估计。
+
+\takeaway{窗框模糊可能来自采样、形状、梯度抵消或初始化。先改变一个条件，观察错误随尺度、视角还是训练过程变化，再决定该改哪一段。}
+\par\noindent\textbf{自测}\quad 为什么在 \texttt{backward()} 后取梯度绝对值无法复现 AbsGS？为什么高 PSNR 不能代替表面距离？
+
+
+\chapter{前馈重建、训练加速与压缩}
+\label{ch:survey-ff}
+第~\ref{sec:feedforward}~节解释了逐场景优化和前馈网络的区别。现在设想一个具体需求：用户先拍两张照片，随后再补拍二十张。产品要很快给出预览，移动端只能容纳有限的高斯。增加照片可以带来更多几何证据，也可能在同一面墙上重复生成大量高斯。我们先看网络怎样推断空间位置，再看怎样控制资源。
+
+\section{两张照片如何告诉网络一个点有多远？}
+\subsection{MVSplat 把匹配过程放进网络}
+第 2 章的 SfM 从少量特征匹配恢复相机和稀疏点。MVSplat\cite{svMvs} 的典型输入已知相机内外参。它在图像特征上构造代价体，保留同一个像素在多个候选深度上的匹配证据。下面手算一次最简单的平行双目情形。
+
+两台相机间距 $b=0.2$ 米，焦距 $f=800$ 像素，左图窗角的横坐标 $u=400$。若左右图已经校正到相同行，右图候选位置为 $u'=u-fb/Z$。
+\begin{center}\small
+\begin{tabular}{@{}rrrr@{}}\toprule
+假设深度 & 视差 & 右图横坐标 & 示例特征相似度\\\midrule
+2 米 & 80 像素 & 320 & 0.10\\
+4 米 & 40 像素 & 360 & 0.92\\
+8 米 & 20 像素 & 380 & 0.18\\\bottomrule
+\end{tabular}
+\end{center}
+最后一列为教学假设。若右图在 360 处也能找到相同窗角，4 米这个假设便有较强支持。一般相机无需平行，可以用第 10 章的反投影把像素放到各个候选深度，再用另一台相机投回特征图。将不同位置与深度的相似度叠起来，就得到一份保留歧义的三维数组。
+
+MVSplat 用跨视角注意力交换信息，利用平面扫描建立匹配证据，再让网络处理代价体、预测和细化深度。深度配合相机射线确定中心，其他输出决定形状、不透明度和颜色。渲染到目标相机的误差可以沿着这条路径传回深度预测模块。重复窗格可能产生多个相似度峰，玻璃反射甚至会让最强匹配落在窗后的虚像上。
+
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}\toprule
+RealEstate10K，论文表 3 & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$\\\midrule
+基础模型去掉代价体 & 22.83 & 0.753 & 0.197\\
+基础模型 & 26.12 & 0.864 & 0.133\\
+基础模型加深度细化 & 26.39 & 0.869 & 0.128\\\bottomrule
+\end{tabular}
+\end{center}
+先比较前两行，代价体对应 $3.29$ dB 差异。再比较后两行，细化对应 $0.27$ dB。若直接用第一行和最后一行相减，就把两个改动的影响混在了一起。论文表 1 的两张输入、三张目标图协议下，pixelSplat 与 MVSplat 在 RealEstate10K 上分别为 25.89 和 26.39 dB，作者列出的含编码与渲染耗时分别为 0.104 和 0.044 秒。这个耗时的倒数也不等于单独的渲染帧率。
+
+\subsection{DepthSplat 让单目先验和多视角匹配互相补充}
+若候选位置全落在没有纹理的白墙上，三个相似度都可能接近 0.9。单目深度网络却可能从窗台、墙角和地面判断这是一块连续平面。DepthSplat\cite{svDepth} 把预训练单目模型的特征引入多视角深度估计，给局部匹配缺少证据的地方提供上下文。相反，当先验误判了奇特的建筑结构，有效视差又能提供校正信息。
+
+这篇论文还反过来使用渲染器训练深度模型。用有相机位姿的多视角照片预测深度与高斯，渲染留出的视角，再把误差反传给深度网络。这样可利用缺少逐像素深度标注的照片。要验证深度是否真的改善，除了看新视角 PSNR，还应在有真实深度的数据上测相对深度误差。否则网络也可能通过改变颜色和不透明度掩盖错误。
+
+\section{缺少位姿和缺少视角，是两种不同的困难}
+\subsection{NoPoSplat 把不同图片的高斯放进同一个坐标系}
+若先为每张图预测一套相机局部高斯，再用不准的位姿拼接，墙上的同一扇窗可能出现两次。相机旋转若有 $1^\circ$ 误差，在焦距 800 像素、靠近主点时，横向偏移约为 $800\tan 1^\circ\approx14$ 像素。它足以让两层窗框明显错开。
+
+NoPoSplat\cite{svNop} 选择共享的规范坐标系，让网络结合多张图片的信息直接预测这个坐标系中的高斯。第一张输入提供参考系，相机内参信息也被编码到网络中。这样可以绕开先独立重建、再依赖外参把多个点集拼起来的误差传播路径。网络仍须从图像判断不同视角之间的空间关系，重复纹理、小重叠和尺度歧义不会自动消失。
+
+\textbf{论文里最容易漏读的一段。}请先读原文的 Evaluation-Time Pose Alignment。作者在评估时冻结高斯，利用目标图像优化目标相机以对齐坐标。生成模型后自由浏览并不需要这一步。表 1 中小重叠组为 22.514 dB，大重叠组为 27.411 dB。输入的重叠程度很重要。尤其不能拿这里对齐后的数字与另一篇固定相机协议的总平均直接排高下。
+
+读到“无需位姿”时，请分开记录三件事：部署时是否输入源相机相对位姿，训练数据是否使用相机标定，以及评估时能否调整目标相机。三项答案可以各不相同。
+
+\subsection{SHARP 从单张照片预测附近视角}
+单张照片没有同一物点的视差证据。SHARP\cite{svSharp} 依靠训练得到的场景先验，从一张图预测带尺度的高斯场景。它面向附近视角合成。想象你向右移动几厘米，原本被树干遮住的一条墙面会露出来。若只把每个像素贴在单层深度图上，移开树干就剩一个洞。
+
+原文图 3 把网络分为预训练编码器、双层深度解码器、深度调整模块和高斯解码器。以深度和输入外观构造初始高斯，再细化其属性。双层布局为同一方向的前后内容提供了表达空间，但第二层未必就是被挡住表面的真实形状。模型在 $768\times768$ 的网格上用两层，约有 $2\times768^2=1179648$ 个高斯。为控制输出规模，它没有采用第 7 章的高阶球谐方案。估算显存时不能给所有前馈方法一律乘上每点 59 个数。
+
+论文表 6 在 A100 上把推理与渲染分开。以 Middlebury 为例，预测为 0.912 秒，渲染为 0.010 秒。按这两个时间简单估算，复用同一份场景渲染 60 张图需 $0.912+60\times0.010=1.512$ 秒，未计文件读写。若每帧重新预测，做的是完全不同的工作。单张正面照即使能生成自然的小幅视差，也没有提供建筑背面真实窗户数量的证据。
+
+\section{EcoSplat：能不能在预测之前就指定高斯预算？}
+第 10 章用每像素一个高斯解释了输出形状。假设每张输入的预测网格是 $256\times256$，24 张图一共会给出 1572864 个候选。即使新照片只比上一张横移一点，固定按像素预测也要再分配一整张网格。这里的数量是教学算例。
+
+EcoSplat\cite{svEco} 把目标数量作为推理时可调的条件。先做像素对齐的高斯训练（PGT），让网络学会从照片生成一份足够完整的表示。再做重要性感知微调（IGF），学习按重要程度选择图元，并根据保留数量调整高斯属性。训练中逐步扩大压缩程度的采样范围，使模型能处理不同预算。
+
+\textbf{为什么选出前 $K$ 个还不够？}假设两层同色高斯在某像素各有 $0.5$ 的有效不透明度，合起来为 $0.75$。删掉一层，只剩 $0.5$。保留下来的高斯如果有机会改变不透明度和形状，才能尝试补回这部分贡献。若两层分属树叶和墙面，直接变得更不透明也可能挡住新的视角。网络需要在多张目标照片上学习这种取舍。
+
+\begin{quote}\small
+\textbf{复现实验。}固定同一组 24 张输入和同一批目标相机。令预算依次为候选总量的 $100\%$、$25\%$、$10\%$、$5\%$。比较直接按不透明度筛选、只学习重要性排序、允许属性随预算改变三种方案。逐项记录实际输出数、编码时间、渲染时间、峰值显存和 LPIPS。尤其检查细栏杆是否先于大片墙面消失。
+\end{quote}
+具体实现把预算编码到预测中，按调整后的不透明度选取前 $K$ 个候选，并以重要性感知的不透明度损失鼓励保留项与淘汰项分开。读表 4 时尤其要看拿掉微调阶段后的结果。
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}\toprule
+RealEstate10K，24 个输入视角 & 保留 $5\%$ 时 PSNR & 保留 $40\%$ 时 PSNR\\\midrule
+去掉初始像素对齐训练 & 22.93 & 23.70\\
+去掉重要性感知微调 & 6.45 & 14.02\\
+去掉重要性感知不透明度损失 & 20.58 & 23.81\\
+完整 EcoSplat & 24.72 & 25.11\\\bottomrule
+\end{tabular}
+\end{center}
+在这组数据上，完整方法把预算从 $40\%$ 降到 $5\%$，PSNR 只下降 $0.39$ dB。没有针对筛选训练过的模型损失更大。这一对照支持在训练中模拟部署时的预算约束，不能据此推断任意已训练场景都可以直接删去 $95\%$ 的高斯。
+
+论文表 1 固定 24 张输入比较不同图元数，表 2 改变输入视图数量，表 3 在 RealEstate10K 训练后转到 ACID 测试。三个实验分别检验压缩、视角数量和跨数据集泛化。还应检查网络是否先产生大量中间候选。最终文件小，并不能推出编码阶段也省显存。
+
+\section{同样是“快”，到底快在哪一步？}
+\subsection{Faster-GS 把一次迭代拆开计时}
+回到原始 3DGS。在前向合成时，GPU 上不同线程分别负责像素，写自己的颜色很方便。反向传播时，上百个像素可能同时给同一个高斯的颜色或中心写梯度。为避免更新互相覆盖，需要协调并发写入，密集区域容易发生原子操作争用。
+
+Faster-GS\cite{svFast} 对已有加速方法进行拆解和组合，同时考察数值稳定性、截断和梯度近似。可以按三个层次读它。
+\begin{enumerate}
+\item \textbf{少做无用的工作。}一个细长倾斜的椭圆，用保守大方框包围会撞上许多空块。更紧的边界、按不透明度调整范围以及块级剔除，可以减少候选。不过筛选也要花时间。
+\item \textbf{改变反向计算分工。}让线程围绕高斯组织贡献归并，减少大量像素竞争同一地址的机会。为了恢复合成过程中的中间量，某些方案需要额外缓存。
+\item \textbf{少搬运数据。}融合参数激活或 Adam 更新，分开放置不同球谐系数，按空间邻近性组织高斯，可以减少临时张量和内存往返。单个算子更快，不保证合起来的加速比可以相乘。
+\end{enumerate}
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrrr@{}}\toprule
+Mip-NeRF 360，表 1 & 训练时间 & 峰值显存 & 高斯数 & PSNR & LPIPS\\\midrule
+论文所用 3DGS & 18分44秒 & 8.8 GiB & 2.74M & 27.53 & 0.256\\
+作者基础实现 & 15分57秒 & 6.3 GiB & 2.67M & 27.57 & 0.255\\
+Faster-GS 完整版 & 4分31秒 & 6.1 GiB & 2.73M & 27.56 & 0.254\\\bottomrule
+\end{tabular}
+\end{center}
+论文使用 RTX 4090。第一行和第三行的时间比为 $1124/271\approx4.15$，两行高斯数却很接近。若改用作者自己的基础实现作基准，加速比为 $957/271\approx3.53$。报告“快几倍”时，应把两端的实现写清楚。这里比较的是训练，不能把它解释成浏览时的 FPS 也变为四倍。
+
+表 2 有一个更值得学习的反例。只加入按高斯组织的反向计算，室内子集从 14 分 29 秒降到 7 分 52 秒，峰值显存却从 6.23 GiB 升到 7.84 GiB。若设备只剩 7 GiB，这项加速单独启用可能反而无法运行。这也解释了为什么完整系统的结果和单个模块要分开看。
+
+\subsection{LightGaussian 与自适应剪枝：少存多少，丢了什么？}
+第 9 章模型的高斯属性若以每个 59 个 FP32 标量计算，仅属性就是 $329928\times59\times4=77863008$ 字节，约 74.3 MiB。文件还可能包含法线占位和文件头。训练时还要为梯度、Adam 和渲染缓存留空间。下面三种办法分别改变存储量的不同因子。
+
+LightGaussian\cite{svLight} 先按跨视角的重要性剪去冗余高斯，再通过恢复训练补回质量。之后用较高阶外观作为教师，在补充的视角上把知识蒸馏到更低阶球谐，最后使用重要性感知的向量量化。以三阶降至一阶为例，颜色系数由 $3(3+1)^2=48$ 个降为 $3(1+1)^2=12$ 个。若其余属性不变，每点从 59 个数降到 23 个。这个推算还没用剪枝和量化。金属反光随视角变化快，检查这类区域比只看正面墙体更能暴露低阶表示的损失。
+
+Wang 等人的 Prune Wisely, Reconstruct Sharply\cite{svPrune} 追问两件事。一次剪枝后应让模型恢复多久？有限图元如何保留锐利边缘？方法用重建的 $L_1$ 表现调节剪枝时机、比例和恢复间隔，并引入三维高斯差分图元。两个不同尺度的核相减可以改变中心与周边的相对响应，用更少图元表达快速变化。把图元换成差分形式以后，还应重新测量每个图元的实际计算代价。
+
+论文表 1 在 Mip-NeRF 360 上列出的模型大小由 645.2 降至 65.3，按同列比值约缩小至原来的 $10.1\%$。PSNR 从 27.47 降到 27.16，LPIPS 从 0.201 升到 0.285。Deep Blending 上 PSNR 则从 29.75 升至 29.87，LPIPS 从 0.244 升至 0.254。同一个技术在两组数据上取舍不同，甚至两种指标也会给出不同偏好。
+
+\clearpage
+\subsection{CityGaussian：地图太大时怎样选择街区细节？}
+假设相机在城堡门前。门把手需要细节，远处街区只占几十个像素。CityGaussian\cite{svCity} 以全局场景先验为共同参考，将大场景划块、为不同块筛选训练照片，再融合局部结果。渲染时可为不同块选择不同细节层级（LoD）。训练分块解决一次装不下整个问题，渲染分级解决当前视野需要多少细节。
+
+块边界最值得检查。一个高斯的中心在左块，它的投影和阴影可能影响右块。若按中心硬切，重叠区域可能重复，边缘也可能留下缝隙。可让相机匀速穿过块边界，记录每帧加载字节、帧时间的第 95 百分位以及同一建筑的亮度变化。平均帧率很高也可能每隔几秒卡顿一次。
+
+\section{算一算：城堡模型只有 32 MiB 预算怎么办？}
+设设备给高斯的原始属性留了 32 MiB，保留全精度浮点。每点 $d$ 个标量，预算允许的最大数量为
+\[
+ N_{\max}=\left\lfloor\frac{32\times 2^{20}}{4d}\right\rfloor.
+\]
+若 $d=59$，最多容纳 142179 个，需要从 329928 个中去掉约 $57\%$。若仅把球谐从三阶降到一阶，$d=23$，原有数量就能装下。两者各自会牺牲什么？
+
+\begin{center}\small
+\begin{tabular}{@{}llr@{}}\toprule
+方案 & 原始属性占用（横条从零起） & MiB\\\midrule
+全量，三阶 & \textcolor{ink}{\rule{74.26mm}{2.8mm}} & 74.26\\
+减半，三阶 & \textcolor{ink}{\rule{37.13mm}{2.8mm}} & 37.13\\
+预算上限 & \textcolor{gray}{\rule{32mm}{0.7mm}} & 32.00\\
+全量，一阶 & \textcolor{accent}{\rule{28.95mm}{2.8mm}} & 28.95\\
+减半，一阶 & \textcolor{accent}{\rule{14.47mm}{2.8mm}} & 14.47\\\bottomrule
+\end{tabular}
+\end{center}
+
+这张图只比较理论存储。减少高斯可能损伤细小的窗框和栏杆，降低球谐阶数可能让玻璃的反光变化不够自然。若要做决定，应在同一组目标相机上对比细线和反光区域，再检验整体画质。还有一项工程前提：渲染器和文件格式要支持紧凑布局。只把高阶系数置零或暂时停用，数组形状没变，就不会得到图中的存储收益。
+
+若 32 MiB 是整个程序的显存上限，上述估计还不够。即使属性能装入，排序缓冲、图像、解码中间量和框架开销仍会占空间。实际测量可以依次记录空场景、加载模型后、第一帧渲染峰值和连续渲染稳态四个数，分辨率与相机路径保持固定。
+
+\takeaway{对新场景，先问生成表示花多久。对已有场景，再问渲染一帧花多久。对小设备，还要问峰值显存和落盘大小。四个数字分别测量。}
+\par\noindent\textbf{自测}\quad 给网络再输入十张相似照片，为何几何可能更稳，渲染却变慢？把高斯数砍半能保证文件和帧时间都减半吗？
+
+
+\chapter{从静态照片到视频、定位和可编辑场景}
+\label{ch:survey-world}
+回看第 9 章的城堡。左下角的行人在一张测试图里出现，模型没有在那个位置画出他。现在设想把任务改成三种。第一种只要一座干净的静态城堡。第二种要求复原行人每一刻的动作。第三种想查询“穿深色衣服的人”再把他移到台阶旁。第一种可能把行人当作干扰，后两种却恰好需要保留他。决定方法之前要先确定哪些变化是要恢复的信号。
+
+\section{相机转动时闪了一下，场景真的在动吗？}
+第 5 章用一个中心深度为高斯排序。若红蓝两个椭球很长并且互相穿插，左边像素可能首先看到红色，右边像素可能首先看到蓝色。只按中心排序时，整片重叠区共用一个顺序。相机转动很小角度，两中心深度交叉，整片颜色就可能突然改变。
+
+沿用红色 $\alpha_r=0.6$、蓝色 $\alpha_b=0.5$ 的例子。交换前后顺序，黑背景下从 $(0.6,0,0.2)$ 变成 $(0.3,0,0.5)$。写成一般形式，两种顺序的颜色之差为
+\[
+ \mathbf C_{r,b}-\mathbf C_{b,r}
+ =\alpha_r\alpha_b(\mathbf c_r-\mathbf c_b).
+\]
+它同时解释了为什么颜色相近、其中一层接近透明时不明显，而两个高对比度的高斯容易出现跳变。
+
+StopThePop\cite{svPop} 通过分层的重排与剔除，让局部顺序更接近相应像素看到的次序，控制全图逐像素完整排序的代价。理解这篇论文要把相机沿小弧线连续移动。逐帧平均 PSNR 可能差不多，人眼却很容易看到轮廓突然翻色。可以固定场景与曝光，渲染一条往返相机路径，记录哪些区域在微小角度变化下发生明显跳变。沿轨迹直接把前后帧相减会把正常视差也算进去。若要量化，应先对齐可见区域并排除真实遮挡变化。
+
+\section{4D-GS：多出来的时间维放在哪里？}
+\subsection{共享一套高斯，再预测形变}
+若每一帧独立训练一份 3DGS，两个相邻时刻的高斯没有天然对应。帧内可以很清晰，播放时仍可能忽明忽暗。Wu 等人的 4D-GS\cite{svDyn} 以一套三维高斯和时空特征描述动态场景。在规范空间保存基本形状，把中心坐标和时间送入形变模块，得到当前时刻的中心、尺度和旋转变化，再交给三维渲染器。
+\[
+ h_i(t)=E(x_i,y_i,z_i,t),\qquad
+ (\Delta\mu_i,\Delta s_i,\Delta r_i)=D(h_i(t)),\qquad
+ \widehat I_{k,t}=\mathcal R(\mathcal G(t),C_{k,t}).
+\]
+这里用 $\Delta r$ 表示旋转修正，具体组合要遵循旋转参数化。$E$ 采用受 HexPlane 启发的分解特征平面。直观地看，可以在 $xy,xz,yz,xt,yt,zt$ 六种平面上查找局部特征，再用小型网络解码。若每个维度都取 128 个格点，完整四维格子有 $128^4$ 个位置，六张单尺度平面只有 $6\times128^2$ 个位置。这个数量练习忽略了通道、多尺度和解码器，不能当作论文的实际压缩率。
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}\toprule
+HyperNeRF vrig，$960\times540$ & PSNR & MS-SSIM & FPS & 存储（MB）\\\midrule
+静态 3D-GS & 19.7 & 0.680 & 55 & 52\\
+4D-GS & 25.2 & 0.845 & 34 & 61\\\bottomrule
+\end{tabular}
+\end{center}
+数据来自论文表 2。增加时空建模之后，图像质量明显上升，也增加了存储和每帧工作量。该表报告的是多尺度结构相似性 MS-SSIM，不宜与第 9 章的单尺度 SSIM 混读。快速大位移、背景缺少初始化点、相机不准仍是作者列出的困难。尤其是单目视频，错误的相机运动可以被网络吸收到物体形变里。
+
+\subsection{RetimeGS：输入了连续时间，为什么中间帧仍会出错？}
+假设只在时刻 0 和 1 看到一只球，横坐标依次为 0 和 10。下面两条轨迹在训练帧上的误差都是零：
+\[
+ x_1(t)=10t,\qquad x_2(t)=10t+4\sin(\pi t).
+\]
+在 $t=0.5$，一条轨迹给出 5，另一条给出 9。仅仅允许网络接收小数时间，无法让端点唯一决定运动。模型也可能用左边一团逐渐消失、右边一团逐渐出现来解释两张照片，中间却出现两只半透明的球。
+
+RetimeGS\cite{svRet} 将这个问题作为时间采样不足来研究。图元具有有效时间范围，空间位置由平滑的样条轨迹描述。双向光流为位置随时间的变化提供初始化和监督，时间上的不透明度限制图元在何时出现、何时消失。训练时还需处理相邻区间在共同端点上互相掩盖的问题。
+
+\textbf{三次渲染是怎样的三次？}对内部训练时刻 $t_i$，左边区间和右边区间各有一组能影响此帧的图元。若只把两组合起来算损失，它们可能各画半幅图，合起来刚好正确。一旦进入区间内部，只剩一组主导，缺失区域就暴露出来。论文第 3.3.2 节在同一时刻分别渲染全部、左组、右组，对单组做不透明度补偿，三张都与该时刻的实拍图比较。它约束了每一组独立解释端点的能力。边界帧只有一组，单独处理。
+
+论文表 1 在 Stage-Capture 的前景区域比较插帧。先对各视角做二维插帧再重建的基线为 28.79 dB、SSIM 0.886、LPIPS 0.0267，RetimeGS 为 30.08 dB、0.904、0.0225。作者使用所有相机，留出中间时刻，避免大片静态背景主导分数。再看表 2，去掉三次渲染监督后降至 27.16 dB，去掉光流监督后为 27.24 dB，去掉光流初始化仍有 29.69 dB。持续监督与只改起点的效果差异，值得在自己的复现中单独测试。这个实验支持时间插值能力，对从未拍摄过的相机是否同样可靠还需要另一套测试。
+
+\begin{center}\small
+\begin{tabular}{@{}p{31mm}p{52mm}p{64mm}@{}}\toprule
+固定什么 & 留出什么 & 可以检验的能力\\\midrule
+已知时间 & 一台未训练相机的图像 & 同一时刻换视角，检查几何与遮挡。\\
+已知相机 & 所有相机的中间帧 & 同一视角换时间，检查轨迹和重影。\\
+相机与时间均变 & 新相机在新时刻的画面 & 同时检验运动、几何与新显露区域。\\\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{从回放到驱动：人物为什么常用专门的模型？}
+若想让视频里的人做一段从未录过的动作，时间戳本身并没有说明胳膊应该抬到多高。GaussianAvatar\cite{svAvatar} 用可驱动的高斯表达人体，将姿态或运动作为条件，再用动态外观网络和可优化的特征张量学习动作相关外观。运动估计和外观可以联合优化，减轻单目姿态不准造成的偏差。
+
+以弯肘为例，骨架能说明手臂大致转向，但袖口褶皱和腋下阴影并不随一块刚体简单旋转。因此应分开测试同一动作换相机，以及同一个人做新动作。前者评估视角合成，后者检验动作泛化。城堡照片没有连续、多次观测到同一行人的动作，换成动态模型也无法从这 11 张照片中验证他的真实轨迹。
+
+\section{相机位姿也能通过高斯反过来求吗？}
+\subsection{SplaTAM 把渲染误差用于跟踪与建图}
+第 9 章先离线求相机，再训练高斯。在机器人或增强现实中，新图像按时间到来，相机轨迹还不知道。SplaTAM\cite{svSplat} 使用 RGB-D 相机，深度观测能给新像素提供距离。把当前地图记为 $\mathcal G_{t-1}$，跟踪时先固定它，寻找可以解释新照片与深度的位姿：
+\[
+ C_t^*=\arg\min_C
+ \sum_{p\in\Omega_{\rm known}}\!
+ \left(\lambda_c\|\widehat I_p(C)-I_{t,p}\|_1+
+ \lambda_d|\widehat D_p(C)-D_{t,p}|\right).
+\]
+这是说明变量分工的简式。地图还没有画到的区域不应强行牵引相机。第 5 章的背景剩余权重正好可以复用，$S(p)=1-\prod_i(1-\alpha_i(p))$ 描述地图在像素处的累计覆盖。高覆盖的可靠区域可用于跟踪，覆盖不足或观测显示有新前景时，可用深度反投影初始化新的高斯。随后使用当前帧和相关关键帧更新地图。
+
+\begin{verbatim}
+for rgb, depth in stream:
+    pose = track(fixed_map, rgb, depth, known_pixels)
+    missing = find_unmapped_regions(map, pose, depth)
+    map.add(unproject(missing, depth, pose))
+    refine_map(map, pose, selected_keyframes)
+\end{verbatim}
+假如深度相机对玻璃测不到距离，低覆盖既可能代表还没走到的区域，也可能代表无效观测。若跟踪阶段已漂移，继续加点还会把同一扇门画两次。评估时要同时报告轨迹误差、深度误差和每帧处理时间。只给一段漂亮的地图漫游视频，无法判断定位是否准确。
+
+\subsection{已建好的地图能多精确地告诉你站在哪里？}
+Kong 等人\cite{svPose} 研究另一种设置：已经有高斯地图，给一张新照片和一个可能不准的初始位姿，怎样精修？如果相机初值把你放到了另一扇相似窗户前，局部优化可能沿错误匹配继续走。即使初值正确，一片外观合理的玻璃也可能有错误深度。
+
+论文分别处理这两种不确定性。首先围绕初值产生多个位姿假设，借助匹配结果调整和选择候选。随后利用 Fisher 信息近似评估几何可靠性，使 PnP 求解在抽取二维与三维对应时偏向更可信的点。PnP 要解决的是已知若干世界点及其像素位置时相机应放在哪里。它比仅凭 RGB 对齐多依赖了一层几何信息。
+
+论文表 5 在 Cambridge Landmarks 上采用 DFNet 初值，粒子数从 2 提到 8 时，各场景中位误差的平均由 $11.8$ 厘米、$0.24^\circ$ 变为 $10.7$ 厘米、$0.20^\circ$。多假设能缓解单个初值的风险，也会增加匹配与评估开销。此处的蒙特卡洛采样发生在相机位姿空间，第 11 章 MCMC 讨论的是高斯参数空间。
+
+\section{让高斯携带颜色以外的信息}
+\subsection{LangSplat 怎样找到城堡的窗户？}
+在 RGB 合成中，$w_i(p)=T_i(p)\alpha_i(p)$ 已经表示每个高斯对这个像素的可见贡献。把颜色向量替换为特征向量 $f_i$，就得到一个可以与二维特征比较的渲染结果：
+\[
+ \widehat F(p)=\sum_i w_i(p) f_i .
+\]
+输入文字“窗户”后，借助图文共同的特征空间，可比较查询向量与解码后特征的相似程度。若直接给第 9 章的 329928 个高斯各存一个 512 维 FP32 向量，仅附加特征就需要约 $644$ MiB，远超原始高斯属性。这个估算解释了为什么要压缩语义信息。
+
+LangSplat\cite{svLanggs} 从 CLIP 获得语义信息，用场景专属的自编码器学习低维表示，并借助 SAM 的分层区域处理物体边界和语义尺度。查询“城堡”“窗户”“窗框”时，对应的区域大小不同。把特征放在同一三维表示上有助于在多个视角保持查询一致，但一个像素仍可能混合玻璃、窗框和树枝的特征。可在新视角手工标出窗框，计算预测掩码与标注的交并比，而不是用 RGB 的 PSNR 评价检索。
+
+\subsection{GaussianEditor：选中物体之后，怎样只改它？}
+若选好一组高斯后继续训练，第 7 章的分裂、克隆和裁剪会改变数组行号。一个固定的行号列表很快就会失效。GaussianEditor\cite{svEdit} 用语义追踪在训练中维持编辑对象的身份，并通过分层高斯策略缓解二维扩散模型指导信号不稳定的问题。可以把它看作在密度控制之外，额外维护“这行属于哪个对象”的关系。
+
+把树移走后，原本被树挡住的墙面也要有内容。若其他视角拍到了墙面，可以借助真实观测；若没有，就只能推断或补全。检验编辑结果至少看三处：目标区域是否符合指令，非目标区域是否保持，换相机后补出的墙砖是否连续。只有第一项好，仍可能得到一张好看但绕过去就穿帮的照片。
+
+\subsection{换灯光为什么比换相机更困难？}
+在原始 3DGS 中，球谐表示特定光照下颜色随观察方向的变化。把太阳从左移到右，窗框投在墙上的阴影也该改变。仅改变球谐的求值方向没有提供新的光源位置，已经存进颜色里的阴影就可能留在原地。
+
+Relightable 3D Gaussians\cite{svRel} 给图元增加法线、材料反射参数和入射光信息，并用基于物理的可微渲染分解外观，利用点表示上的射线追踪计算可见性。简化到漫反射表面，若亮度约为反照率 $\rho$ 乘照度 $E$，则 $0.2\times1$ 和 $0.4\times0.5$ 给出相同结果。单一照明条件下材质与光照存在歧义。要验证分解，应该保持相机不变，换一组已知灯光，对比阴影方向和反射变化。
+
+\subsection{生成和重建怎样共享一套渲染器？}
+Text-to-3D using Gaussian Splatting\cite{svGen} 研究从文字生成三维内容。它利用三维点云扩散先验和二维分数蒸馏采样（SDS）建立粗几何，再细化外观与纹理。SDS 的直观作用是借助预训练图像模型给当前渲染图提供符合文字描述的更新方向，沿可微渲染器将它传回高斯。它和第 7 章逐像素对照实拍图的监督来源不同。
+
+“生成一座法式城堡”和“恢复索镇城堡真实的背面”有完全不同的证据要求。生成模型可以给出合理的背面。只有实拍、扫描或其他独立证据，才能检验这个背面是否与那座真实建筑一致。
+
+\section{回到自己的实验：下一篇论文怎样选？}
+\subsection{先用原来的 11 张照片做三项对照}
+\textbf{实验一，先排除视角划分。}保留第 9 章的原始结果作基线，再做一组仅留出轨迹内部视角的实验。训练照片数量、分辨率、迭代数和共享 SfM 条件保持一致，明确列出每组文件名。分别报告两张图，不用一个平均数掩盖端点外推与内部插值的差异。两组的目标图已经不同，所以差值不能作为算法改进量。若要比较两种算法，应让它们在每个划分上各跑一遍。
+
+\textbf{实验二，找出缺失的细节。}固定划分，记录原始增密和 AbsGS 各自触发分裂的次数。在同一张窗框裁剪图上比较梯度抵消、最终数量和误差。匹配预算时允许分别调阈值，但只能用训练或验证数据选择阈值。若误差集中在只出现一次的行人身上，继续增点没有增加新的几何证据。
+
+\textbf{实验三，区分视角变化和采样率变化。}为测试相机准备多分辨率目标图，缩放内参时同时更新焦距与主点，按统一的像素中心约定处理。把同一视角的图像逐级下采样，检查细栏杆和屋瓦。若要检验高分辨率恢复，需从原始照片保留真正的高分辨率参考图；把低分辨率真值插值放大不会增加证据。对齐去畸变裁剪区域后，再比较经典滤波与 Mip-Splatting。
+
+\subsection{三个容易误读的结论}
+\begin{enumerate}
+\item \textbf{“有 33 万个高斯，就有 33 万个可靠的三维点。”}第 11 章的两层红色反例说明，同样的颜色可以对应不同深度。要增加几何可信度，需要深度、法线、多视角一致性或独立扫描验证。
+\item \textbf{“前馈一次就完成，所以完全没有优化。”}查看优化发生在大规模训练、单场景微调还是评估相机对齐。每个阶段得到的信息和付出的代价不同。
+\item \textbf{“连续播放很稳，说明动态重建正确。”}静态排序跳变、物体随时间变形和相机估计误差都能造成闪烁。先固定两个变量，只改变一个，再看伪影是否随它出现。
+\end{enumerate}
+
+\textbf{推荐的精读顺序。}接着第 7 章读 AbsGS 的梯度图和 MCMC 的消融表，接着第 5 章读 Mip-Splatting 表 3 与 2DGS 表 5。若关注前馈，按 MVSplat、NoPoSplat、SHARP、EcoSplat 的顺序分别追踪深度、坐标系、遮挡和数量。若关注视频，先看 StopThePop 的静态相机路径，再读 4D-GS 和 RetimeGS 的时间留出协议。读每篇都写下它改动的变量、对照组、失败条件和你能复核的一张表。
+
+\takeaway{渲染器可以给颜色、深度、特征和相机位姿传递梯度。研究问题决定哪些变量应当更新，也决定什么观测可以检验结果。}
+\par\noindent\textbf{自测}\quad 静态场景的画面为什么会跳变？为什么要用全部相机共同留出一个时间点，才能检验时间插值？
+
 
 \appendix
 
@@ -540,11 +1555,17 @@ $\Theta,\mathcal L$ & 参数集合、损失 & 依模型而定\\\bottomrule
 
 \textbf{第 9 章。}二维中心拟合没有深度歧义、多相机约束或遮挡，因此不能检验三维几何。有限差分跨越离散排序边界时可能与当前分支解析导数不一致，甚至在不连续处没有通常意义的一阶导数。
 
+\textbf{第 11 章。}在像素贡献求和之后，抵消的方向信息已经消失，取绝对值无法恢复。不同深度和不透明度的组合能产生相同颜色，所以表面质量另需独立的几何检验。
+
+\textbf{第 12 章。}更多照片提供视差，也可能导致像素对齐模型产生重复图元。每点属性、量化位宽、屏幕覆盖和透明层数都可能变化。图元数减半时，文件和帧时间未必同步减半。
+
+\textbf{第 13 章。}中心深度排序翻转能让整个重叠区域同时变色。若训练中另一个相机拍到了同一时刻，网络已获得当时的运动信息。要检验纯时间插值，应在所有相机中共同留出该时刻。
+
 \clearpage
 
 \backmatter
 \begingroup\small\linespread{1.1}\selectfont
-\begin{thebibliography}{10}
+\begin{thebibliography}{99}
 
 \bibitem{hartley2004}
 Richard Hartley and Andrew Zisserman.
@@ -623,6 +1644,121 @@ Matthias Zwicker, Hanspeter Pfister, Jeroen van Baar, and Markus Gross.
 \newblock {\em IEEE Transactions on Visualization and Computer Graphics},
   8(3):223--238, 2002.
 \newblock \url{https://doi.org/10.1109/TVCG.2002.1021576}.
+
+\bibitem{svAbs}
+Ye 等.
+\newblock AbsGS: Recovering Fine Details for 3D Gaussian Splatting.
+\newblock 2024，arXiv:2404.10484。 \href{https://arxiv.org/abs/2404.10484}{论文入口}。
+
+\bibitem{svMcmc}
+Kheradmand 等.
+\newblock 3D Gaussian Splatting as Markov Chain Monte Carlo.
+\newblock NeurIPS 2024，arXiv:2404.09591。 \href{https://arxiv.org/abs/2404.09591}{论文入口}。
+
+\bibitem{svGut}
+Wu 等.
+\newblock 3DGUT: Enabling Distorted Cameras and Secondary Rays in Gaussian Splatting.
+\newblock CVPR 2025，arXiv:2412.12507。 \href{https://arxiv.org/abs/2412.12507}{论文入口}。
+
+\bibitem{svMvs}
+Chen 等.
+\newblock MVSplat: Efficient 3D Gaussian Splatting from Sparse Multi-View Images.
+\newblock ECCV 2024，arXiv:2403.14627。 \href{https://arxiv.org/abs/2403.14627}{论文入口}。
+
+\bibitem{svNop}
+Ye 等.
+\newblock No Pose, No Problem: Surprisingly Simple 3D Gaussian Splats from Sparse Unposed Images.
+\newblock ICLR 2025，arXiv:2410.24207。 \href{https://arxiv.org/abs/2410.24207}{论文入口}。
+
+\bibitem{svSharp}
+Mescheder 等.
+\newblock Sharp Monocular View Synthesis in Less Than a Second.
+\newblock 2025，arXiv:2512.10685。 \href{https://arxiv.org/abs/2512.10685}{论文入口}。
+
+\bibitem{svDyn}
+Wu 等.
+\newblock 4D Gaussian Splatting for Real-Time Dynamic Scene Rendering.
+\newblock CVPR 2024，arXiv:2310.08528。 \href{https://arxiv.org/abs/2310.08528}{论文入口}。
+
+\bibitem{svPop}
+Radl 等.
+\newblock StopThePop: Sorted Gaussian Splatting for View-Consistent Real-time Rendering.
+\newblock arXiv:2402.00525。 \href{https://arxiv.org/abs/2402.00525}{论文入口}。
+
+\bibitem{svDepth}
+Xu 等.
+\newblock DepthSplat: Connecting Gaussian Splatting and Depth.
+\newblock arXiv:2410.13862。 \href{https://arxiv.org/abs/2410.13862}{论文入口}。
+
+\bibitem{svLight}
+Fan 等.
+\newblock LightGaussian: Unbounded 3D Gaussian Compression with 15x Reduction and 200+ FPS.
+\newblock arXiv:2311.17245。 \href{https://arxiv.org/abs/2311.17245}{论文入口}。
+
+\bibitem{svCity}
+Liu 等.
+\newblock CityGaussian: Real-time High-quality Large-Scale Scene Rendering with Gaussians.
+\newblock arXiv:2404.01133。 \href{https://arxiv.org/abs/2404.01133}{论文入口}。
+
+\bibitem{svSplat}
+Keetha 等.
+\newblock SplaTAM: Splat, Track \& Map 3D Gaussians for Dense RGB-D SLAM.
+\newblock arXiv:2312.02126。 \href{https://arxiv.org/abs/2312.02126}{论文入口}。
+
+\bibitem{svLanggs}
+Qin 等.
+\newblock LangSplat: 3D Language Gaussian Splatting.
+\newblock arXiv:2312.16084。 \href{https://arxiv.org/abs/2312.16084}{论文入口}。
+
+\bibitem{svEdit}
+Chen 等.
+\newblock GaussianEditor: Swift and Controllable 3D Editing with Gaussian Splatting.
+\newblock arXiv:2311.14521。 \href{https://arxiv.org/abs/2311.14521}{论文入口}。
+
+\bibitem{svGen}
+Chen 等.
+\newblock Text-to-3D using Gaussian Splatting.
+\newblock arXiv:2309.16585。 \href{https://arxiv.org/abs/2309.16585}{论文入口}。
+
+\bibitem{svRel}
+Gao 等.
+\newblock Relightable 3D Gaussians: Realistic Point Cloud Relighting with BRDF Decomposition and Ray Tracing.
+\newblock arXiv:2311.16043。 \href{https://arxiv.org/abs/2311.16043}{论文入口}。
+
+\bibitem{svAvatar}
+Hu 等.
+\newblock GaussianAvatar: Towards Realistic Human Avatar Modeling from a Single Video via Animatable 3D Gaussians.
+\newblock arXiv:2312.02134。 \href{https://arxiv.org/abs/2312.02134}{论文入口}。
+
+\bibitem{svFish}
+Yang 等.
+\newblock DirectFisheye-GS: Enabling Native Fisheye Input in Gaussian Splatting with Cross-View Joint Optimization.
+\newblock CVPR 2026。 \href{https://openaccess.thecvf.com/content/CVPR2026/html/Yang_DirectFisheye-GS_Enabling_Native_Fisheye_Input_in_Gaussian_Splatting_with_Cross-View_CVPR_2026_paper.html}{论文入口}。
+
+\bibitem{svFast}
+Hahlbohm 等.
+\newblock Faster-GS: Analyzing and Improving Gaussian Splatting Optimization.
+\newblock CVPR 2026。 \href{https://openaccess.thecvf.com/content/CVPR2026/html/Hahlbohm_Faster-GS_Analyzing_and_Improving_Gaussian_Splatting_Optimization_CVPR_2026_paper.html}{论文入口}。
+
+\bibitem{svPrune}
+Wang 等.
+\newblock Prune Wisely, Reconstruct Sharply: Compact 3D Gaussian Splatting via Adaptive Pruning and Difference-of-Gaussian Primitives.
+\newblock CVPR 2026。 \href{https://openaccess.thecvf.com/content/CVPR2026/html/Wang_Prune_Wisely_Reconstruct_Sharply_Compact_3D_Gaussian_Splatting_via_Adaptive_CVPR_2026_paper.html}{论文入口}。
+
+\bibitem{svEco}
+Park 等.
+\newblock EcoSplat: Efficiency-controllable Feed-forward 3D Gaussian Splatting from Multi-view Images.
+\newblock CVPR 2026。 \href{https://openaccess.thecvf.com/content/CVPR2026/html/Bui_EcoSplat_Efficiency-controllable_Feed-forward_3D_Gaussian_Splatting_from_Multi-view_Images_CVPR_2026_paper.html}{论文入口}。
+
+\bibitem{svPose}
+Kong 等.
+\newblock Rethinking Pose Refinement in 3D Gaussian Splatting under Pose Prior and Geometric Uncertainty.
+\newblock CVPR 2026。 \href{https://openaccess.thecvf.com/content/CVPR2026/html/Kong_Rethinking_Pose_Refinement_in_3D_Gaussian_Splatting_under_Pose_Prior_CVPR_2026_paper.html}{论文入口}。
+
+\bibitem{svRet}
+Wang 等.
+\newblock RetimeGS: Continuous-Time Reconstruction of 4D Gaussian Splatting.
+\newblock CVPR 2026。 \href{https://openaccess.thecvf.com/content/CVPR2026/html/Wang_RetimeGS_Continuous-Time_Reconstruction_of_4D_Gaussian_Splatting_CVPR_2026_paper.html}{论文入口}。
 
 \end{thebibliography}
 

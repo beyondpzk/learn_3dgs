@@ -1,4 +1,4 @@
-"""Original vector illustrations; fixed seed; all scenes are synthetic."""
+"""Original illustrations; fixed seed; all scenes are synthetic."""
 from pathlib import Path
 import numpy as np
 import matplotlib
@@ -138,4 +138,32 @@ from matplotlib.ticker import FuncFormatter, NullFormatter
 axes[2].yaxis.set_major_formatter(FuncFormatter(lambda value, pos: f'{value:.0e}'))
 axes[2].yaxis.set_minor_formatter(NullFormatter())
 save(fig,'fit')
-print(f'Generated {len(list(OUT.glob("*.pdf")))} vector figures in {OUT}')
+
+# Shared rig and scene editing: original synthetic demonstration.
+from scene_lab import scene, rig_cameras, assemble, render_views, TRUE_COLORS
+bg_demo, actor_demo = scene()
+rig_demo = rig_cameras()
+fig,ax=plt.subplots(figsize=(8,5),layout='constrained')
+ax.scatter(bg_demo[0][bg_demo[2]==0,0],bg_demo[0][bg_demo[2]==0,1],s=22,color=BLUE,label='静态建筑高斯')
+for c,T in enumerate(rig_demo):
+    origin=T[:2,3]; direction=T[:2,2]
+    ax.scatter(*origin,color=TEAL,s=25)
+    ax.annotate('',origin+2*direction,origin,arrowprops=dict(arrowstyle='->',color=TEAL,lw=1.8))
+    ax.text(*(origin+2.45*direction),f'C{c}',ha='center',va='center')
+ax.plot([4,4],[-1.2,1.2],'--',color=ORANGE,label='演员轨迹')
+for t in [0,1]:
+    actor_mu=assemble(bg_demo,actor_demo,t)[0][-len(actor_demo[0]):]
+    ax.scatter(actor_mu[:,0],actor_mu[:,1],color=ORANGE,s=45,alpha=.5+.4*t)
+    ax.text(4.6,-1.2+2.4*t,f't = {t}',color=ORANGE)
+ax.set(xlim=(-8,9),ylim=(-8,8),xlabel='世界 X（米）',ylabel='世界 Y（米）',aspect='equal')
+ax.legend(loc='upper right',fontsize=9);ax.grid(alpha=.15)
+save(fig,'rig_scene')
+
+fig,axes=plt.subplots(2,6,figsize=(12,4),layout='constrained')
+for row,t in enumerate([0,1]):
+    views=render_views(assemble(bg_demo,actor_demo,t),rig_demo,np.eye(4),TRUE_COLORS)
+    for c,view in enumerate(views):
+        axes[row,c].imshow(np.clip(view,0,1));axes[row,c].set_title(f't={t} / C{c}',fontsize=10);axes[row,c].axis('off')
+save(fig,'surround_demo')
+
+print(f'Generated {len(list(OUT.glob("*.pdf")))} PDF figures in {OUT}')

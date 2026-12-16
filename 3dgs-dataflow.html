@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3DGS 数据流 &amp; Camera 数据结构</title>
+<style>
+  :root { --bg:#0f1115; --card:#1a1d24; --border:#2a2f3a; --text:#e6e8ec; --muted:#9aa3b2; --accent:#4da3ff; --green:#3ecf8e; --orange:#f5a623; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); line-height:1.7; padding:40px 20px; }
+  .wrap { max-width:1000px; margin:0 auto; }
+  h1 { font-size:28px; margin:0 0 8px; }
+  h2 { font-size:21px; margin:40px 0 14px; padding-bottom:8px; border-bottom:1px solid var(--border); }
+  h3 { font-size:17px; margin:24px 0 10px; color:var(--accent); }
+  .sub { color:var(--muted); margin-bottom:30px; }
+  code { background:#232834; padding:2px 7px; border-radius:4px; font-family:"SF Mono",Menlo,Consolas,monospace; font-size:13px; color:#ffd479; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px 24px; margin:16px 0; }
+  table { width:100%; border-collapse:collapse; margin:12px 0; font-size:14px; }
+  th,td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:13px; white-space:nowrap; }
+  td.f { font-family:Menlo,Consolas,monospace; font-size:13px; color:#8bd5ff; white-space:nowrap; }
+  td.t { font-family:Menlo,Consolas,monospace; font-size:13px; color:var(--muted); white-space:nowrap; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; margin-left:6px; }
+  .tag-core { background:rgba(62,207,142,.15); color:var(--green); }
+  .tag-opt { background:rgba(245,166,35,.15); color:var(--orange); }
+  .flow { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:16px 0; font-size:14px; }
+  .flow .node { background:#232834; border:1px solid var(--border); padding:8px 14px; border-radius:8px; font-family:Menlo,monospace; font-size:13px; }
+  .flow .arrow { color:var(--muted); }
+  .note { background:rgba(77,163,255,.08); border-left:3px solid var(--accent); padding:12px 16px; border-radius:0 8px 8px 0; margin:16px 0; font-size:14px; }
+  .hl { color:var(--green); font-weight:600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>3DGS 的「一个样本」长什么样</h1>
+<p class="sub">graphdeco-inria/gaussian-splatting · 数据加载结构 · 对应 <code>scene/dataset_readers.py</code> 与 <code>scene/cameras.py</code></p>
+
+<div class="note">
+  <strong>先厘清一个概念：</strong>3DGS <strong>没有</strong> PyTorch 的 <code>DataLoader</code> / <code>Dataset.__getitem__</code>。
+  它自己管理相机列表 —— <code>scene.getTrainCameras()</code> 返回一个 <code>Camera</code> 对象列表，
+  训练循环里每轮 <code>viewpoint_stack.pop(rand_idx)</code> 随机取一个 <code>Camera</code>，这个 <code>Camera</code> 就是「一个训练样本」。
+</div>
+
+<h2>1. 数据流总览</h2>
+<div class="flow">
+  <div class="node">transforms.json / COLMAP 文件</div><span class="arrow">→</span>
+  <div class="node">CameraInfo<br>(NamedTuple)</div><span class="arrow">→</span>
+  <div class="node">SceneInfo<br>(NamedTuple)</div><span class="arrow">→</span>
+  <div class="node">Camera<br>(nn.Module)</div><span class="arrow">→</span>
+  <div class="node">render() 输入</div>
+</div>
+<p>从磁盘文件到训练样本，经过 <strong>三个结构</strong>，一层层把「位姿 + 图像」包装成带 GPU tensor 的 <code>Camera</code> 对象。</p>
+
+<h2>2. CameraInfo —— 读文件时的中间产物</h2>
+<p>定义在 <code>scene/dataset_readers.py:26</code>，是 <code>readCamerasFromTransforms</code> / <code>readColmapCameras</code> 解析完每个相机后的临时记录（全是 numpy/纯类型，还没上 GPU）。</p>
+<table>
+  <tr><th>字段</th><th>类型</th><th>含义</th></tr>
+  <tr><td class="f">uid</td><td class="t">int</td><td>相机 id</td></tr>
+  <tr><td class="f">R</td><td class="t">np.array (3,3)</td><td>旋转（<strong>转置存储</strong>，见 getWorld2View2）</td></tr>
+  <tr><td class="f">T</td><td class="t">np.array (3,)</td><td>平移</td></tr>
+  <tr><td class="f">FovY / FovX</td><td class="t">float</td><td>垂直 / 水平视场角（弧度）</td></tr>
+  <tr><td class="f">image_path</td><td class="t">str</td><td>图像文件完整路径</td></tr>
+  <tr><td class="f">image_name</td><td class="t">str</td><td>图像文件名（不含扩展名）</td></tr>
+  <tr><td class="f">width / height</td><td class="t">int</td><td>图像尺寸</td></tr>
+  <tr><td class="f">is_test</td><td class="t">bool</td><td>是否测试视角</td></tr>
+  <tr><td class="f">depth_path / depth_params</td><td class="t">str / dict</td><td>深度图（可选，默认 <code>""</code> / <code>None</code>）</td></tr>
+</table>
+
+<h2>3. Camera —— 「一个样本」的本体（nn.Module）</h2>
+<p>定义在 <code>scene/cameras.py:19</code>。训练时每个样本真正携带、并被 <code>render()</code> 用到的字段：</p>
+
+<table>
+  <tr><th>字段</th><th>类型</th><th>训练时的作用</th></tr>
+  <tr><td class="f">original_image</td><td class="t">tensor (3,H,W)</td><td><span class="tag tag-core">核心</span> GT 图像，0~1，算 loss 用</td></tr>
+  <tr><td class="f">world_view_transform</td><td class="t">tensor (4,4)</td><td><span class="tag tag-core">核心</span> 外参，world→camera（转置存储）</td></tr>
+  <tr><td class="f">projection_matrix</td><td class="t">tensor (4,4)</td><td><span class="tag tag-core">核心</span> 内参投影（FOV → 像素）</td></tr>
+  <tr><td class="f">full_proj_transform</td><td class="t">tensor (4,4)</td><td><span class="tag tag-core">核心</span> 外参 × 内参，一次变换到位</td></tr>
+  <tr><td class="f">camera_center</td><td class="t">tensor (3,)</td><td><span class="tag tag-core">核心</span> 相机中心（算视角方向 / SH）</td></tr>
+  <tr><td class="f">alpha_mask</td><td class="t">tensor (1,H,W)</td><td>alpha 掩码（无则全 1）</td></tr>
+  <tr><td class="f">image_width / image_height</td><td class="t">int</td><td>图像尺寸</td></tr>
+  <tr><td class="f">FoVx / FoVy</td><td class="t">float</td><td>视场角</td></tr>
+  <tr><td class="f">znear / zfar</td><td class="t">float</td><td>近/远裁剪面（0.01 / 100）</td></tr>
+  <tr><td class="f">trans / scale</td><td class="t">np.array / float</td><td>场景归一化（默认 [0,0,0] / 1.0）</td></tr>
+  <tr><td class="f">invdepthmap</td><td class="t">tensor (1,H,W)</td><td><span class="tag tag-opt">可选</span> 深度正则化用，默认 None</td></tr>
+</table>
+
+<h3>关键：相机位姿的「转置存储」约定</h3>
+<div class="card">
+  <p><code>world_view_transform</code> 是 <code>getWorld2View2(R, T)</code> 的结果再 <code>.transpose(0,1)</code>，也就是「列主序」存储，方便 CUDA kernel 直接按 <code>matrix[idx]</code> 取列。</p>
+  <p>对应关系：<code>full_proj_transform = world_view_transform @ projection_matrix</code>，把「世界坐标 → 相机坐标 → 屏幕像素」两步合成一个矩阵。</p>
+</div>
+
+<h3>为什么有了外参，还要单独存 camera_center？</h3>
+<div class="card">
+  <p>外参和相机中心其实是<strong>同一份信息的两种形态</strong>——<code>camera_center = world_view_transform.inverse()[3,:3]</code>（即 <code>-Rᵀ@t</code>），官方在 <code>Camera</code> 构造时（<code>cameras.py:89</code>）就反推存好了。但两者<strong>各管一件独立的事</strong>：</p>
+  <table>
+    <tr><th></th><th>外参 <code>world_view_transform</code> / <code>full_proj_transform</code></th><th>相机中心 <code>camera_center</code></th></tr>
+    <tr><td><strong>干什么</strong></td><td><strong>投影</strong>：把 3D 高斯中心变换到屏幕 2D</td><td><strong>算视线方向</strong>：用于 SH 的视角相关颜色</td></tr>
+    <tr><td><strong>需要什么</strong></td><td>完整的 4×4 矩阵（旋转 + 平移 + 透视）</td><td>一个 3D 点（相机位置）</td></tr>
+  </table>
+  <p><strong>为什么 SH 颜色需要相机中心：</strong>3DGS 的颜色是视角相关的（球谐 SH），同一个高斯从不同角度看颜色不同，要算颜色就得先算「视线方向」：</p>
+  <pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6"><code>视线方向 dir = normalize(高斯位置 - 相机位置)</code></pre>
+  <p>CUDA 里（<code>forward.cu:26</code>）：<code>dir = pos - campos</code>，其中 <code>campos</code> 就是 <code>camera_center</code>（Python 侧 <code>gaussian_renderer/__init__.py:46</code> 单独传进去）。</p>
+  <p>一句话：<strong>投影和着色是渲染里的两件独立的事</strong>，各自拿自己需要的最简形式——投影拿矩阵，着色拿位置点。单独存一个 3 元向量而不是每帧对几百万个高斯都求逆矩阵，既是效率考虑，也是语义清晰。</p>
+</div>
+
+<h3>球谐（Spherical Harmonics）—— 视角相关颜色的数学工具</h3>
+<div class="card">
+  <p><strong>一句话：</strong>球谐是「球面上的傅里叶级数」——用一组正交的基函数，表示任意「方向 → 值」的函数。</p>
+
+  <p><strong>类比（先建立直觉）：</strong></p>
+  <table>
+    <tr><th>傅里叶级数</th><th>球谐（SH）</th></tr>
+    <tr><td>用 sin/cos 的线性组合表示「时间上的信号」</td><td>用球面基函数的线性组合表示「方向上的值」</td></tr>
+    <tr><td>定义在一条线段上（一维）</td><td>定义在球面上（二维，方向）</td></tr>
+    <tr><td>基函数：sin(nx)、cos(nx)</td><td>基函数：<code>SH_k(direction)</code>（16 个固定函数）</td></tr>
+  </table>
+
+  <p><strong>在 3DGS 里的作用：</strong>高斯颜色是<strong>视角相关</strong>的——同一个高斯从不同角度看颜色不同（比如高光、菲涅尔效应）。SH 把这个「方向 → 颜色」函数表示成基函数的线性组合：</p>
+  <pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6"><code>颜色 C(方向 d) = 0.5 + Σ f_k · SH_k(d)
+                k=0..15
+
+其中：d     = 视线方向（前面说的 camera_center 算出来的）
+     SH_k  = 16 个固定的基函数（不含可学习参数，纯解析）
+     f_k   = 每个高斯可学习的系数（16 系数 × RGB 3 通道 = 48 个）</code></pre>
+
+  <p><strong>「阶」的含义（为什么 3 阶是 16 个）：</strong>SH 按「阶」（band）分层，越高阶能表示越细的视角变化：</p>
+  <table>
+    <tr><th>阶（band）</th><th>系数个数</th><th>能表示什么</th></tr>
+    <tr><td>0 阶</td><td>1</td><td>常数 —— 视角无关的平均颜色（漫反射）</td></tr>
+    <tr><td>1 阶</td><td>3</td><td>随方向的线性变化</td></tr>
+    <tr><td>2 阶</td><td>5</td><td>更细的视角变化</td></tr>
+    <tr><td>3 阶</td><td>7</td><td>最高频变化（镜面高光等）</td></tr>
+  </table>
+  <p>合计 1+3+5+7 = <strong>16</strong> 个基函数。这也是为什么官方代码里 <code>_features_dc</code>（0 阶，1 个）和 <code>_features_rest</code>（1~3 阶，15 个）加起来正好 16。</p>
+
+  <div class="note">
+    <strong>关键理解：</strong>基函数 <code>SH_k</code> 是<strong>固定不变</strong>的（只依赖方向 d，是纯解析函数），
+    训练时优化的是<strong>系数 f_k</strong>。所以「训练 SH」=「给每个高斯学出一组 48 个系数」，
+    让它从不同角度看能呈现正确的颜色。你代码里的 <code>sh_basis(d)</code>（16 个基函数）和
+    <code>_sh</code>（48 个可学习系数）就是这两部分。
+  </div>
+</div>
+
+<h2>4. SfM 点云是什么（前置步骤）</h2>
+<p><strong>一句话：</strong>SfM（Structure from Motion，运动恢复结构）从「不同角度拍同一场景的多张照片」中，同时恢复出两样东西——每张照片的<strong>相机位姿</strong>，和场景的<strong>稀疏 3D 点云</strong>。</p>
+
+<h3>核心原理：三角化</h3>
+<p>同一个特征点（比如桌角）出现在两张照片里位置不同（视差）。分别从两个相机位置沿「该点方向」画射线，两条射线的<strong>交点</strong>就是它的 3D 位置——和人眼用视差判断距离同理。</p>
+
+<h3>流程</h3>
+<div class="flow">
+  <div class="node">多张照片</div><span class="arrow">→</span>
+  <div class="node">特征提取<br>(SIFT)</div><span class="arrow">→</span>
+  <div class="node">特征匹配</div><span class="arrow">→</span>
+  <div class="node">三角化</div><span class="arrow">→</span>
+  <div class="node">束调整<br>(BA 全局优化)</div><span class="arrow">→</span>
+  <div class="node">稀疏点云<br>+ 相机位姿</div>
+</div>
+
+<h3>SfM 点云的特点</h3>
+<table>
+  <tr><th>特点</th><th>说明</th></tr>
+  <tr><td><strong>稀疏</strong></td><td>只有特征点（几万~几十万个），不是密集表面</td></tr>
+  <tr><td><strong>带颜色</strong></td><td>每个点从照片取 RGB</td></tr>
+  <tr><td><strong>落在表面</strong></td><td>点是物体上的特征点，大致在物体表面</td></tr>
+  <tr><td><strong>带位姿</strong></td><td>顺带输出每张照片的相机位姿</td></tr>
+</table>
+
+<h3>在 3DGS 里的角色</h3>
+<p>论文用的 SfM 工具是 <strong>COLMAP</strong>，它产出两样东西，正好对应 3DGS 的两个输入：</p>
+<table>
+  <tr><th>COLMAP 产出</th><th>喂给 3DGS 的哪个部分</th></tr>
+  <tr><td>相机位姿（R, t）</td><td>Camera（渲染）</td></tr>
+  <tr><td>稀疏点云（points3D.ply）</td><td>create_from_pcd（初始化高斯）</td></tr>
+</table>
+
+<h3>能不能跳过 COLMAP？—— 能，如果有设备直接「量」出这三样</h3>
+<div class="card">
+  <p>3DGS 的输入本质上是三样东西：<strong>照片 + 相机位姿 + 点云</strong>。COLMAP 只是「没有传感器时，从照片反推位姿和点云」的<strong>软件手段</strong>。</p>
+  <p>如果有设备直接「量」出这三样（拍照 + LiDAR 扫深度 + SLAM 算位姿），就可以<strong>完全跳过 COLMAP</strong>：</p>
+  <pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6"><code>设备（拍照 + LiDAR + SLAM）
+  ├─ 照片（RGB 相机）
+  ├─ 密集点云（LiDAR 融合）
+  └─ 位姿（SLAM）
+       ↓ 标定对齐 + 点云下采样
+       ↓
+  直接喂 3DGS（跳过 COLMAP）</code></pre>
+  <p><strong>三个关键差别（为什么能跳过，但要留意）：</strong></p>
+  <table>
+    <tr><th>差别</th><th>说明</th></tr>
+    <tr><td>算位姿用 SLAM 不是 SfM</td><td>SLAM 在线实时（增量 + 回环校正），SfM 离线全局（束调整）</td></tr>
+    <tr><td>设备点云是密集的</td><td>比 SfM 稀疏点云更完整，但需下采样（初始高斯不能太多）</td></tr>
+    <tr><td>前提：三者同一坐标系</td><td>RGB-LiDAR 外参标定 + 统一 SLAM 位姿，否则照片和点云错位会崩</td></tr>
+  </table>
+  <div class="note">
+    <strong>这正是手持扫描设备（iPhone/iPad LiDAR、Polycam、RealityScan 等）做重建的思路</strong>——设备「量」出
+    照片 + 位姿 + 点云，直接喂 3DGS 重建。COLMAP 不是 3DGS 的必要组成部分，只是「从照片反推」的软件手段；
+    设备是「直接测量」的硬件手段，<strong>目的一样，殊途同归</strong>。3DGS 只认「照片 + 位姿 + 点云」，
+    至于这三样是「算出来的」还是「量出来的」，它根本不关心。
+  </div>
+</div>
+
+<h2>5. gaussians 从哪来（create_from_pcd）</h2>
+<p><code>render()</code> 的另一个输入 <code>gaussians</code> 不是凭空来的，它是「SfM 点云 → <code>create_from_pcd</code>」初始化出来的。</p>
+
+<div class="flow">
+  <div class="node">points3D.ply<br>(SfM 稀疏点云)</div><span class="arrow">→</span>
+  <div class="node">BasicPointCloud<br>(位置 + 颜色)</div><span class="arrow">→</span>
+  <div class="node">GaussianModel()<br>(空模型)</div><span class="arrow">→</span>
+  <div class="node">create_from_pcd()</div><span class="arrow">→</span>
+  <div class="node">gaussians<br>(5 组可学习参数)</div>
+</div>
+
+<p>三步：先建空模型（<code>train.py:50</code>）→ Scene 构造时读点云并触发初始化（<code>scene/__init__.py:81</code>）→ <code>create_from_pcd</code> 把每个点变成一个高斯（<code>gaussian_model.py:149-176</code>）。</p>
+
+<h3>每个参数怎么初始化</h3>
+<table>
+  <tr><th>高斯参数</th><th>初始值来源</th><th>代码</th></tr>
+  <tr><td class="f">_xyz</td><td>直接用点云坐标</td><td><code>fused_point_cloud = pcd.points</code></td></tr>
+  <tr><td class="f">_features_dc</td><td>点云颜色 → SH 0 阶</td><td><code>RGB2SH(pcd.colors)</code></td></tr>
+  <tr><td class="f">_scaling</td><td>到最近邻点的距离</td><td><code>log(sqrt(distCUDA2(points)))</code></td></tr>
+  <tr><td class="f">_rotation</td><td>单位四元数（不旋转）</td><td><code>rots[:,0] = 1</code></td></tr>
+  <tr><td class="f">_opacity</td><td>固定 0.1</td><td><code>inverse_sigmoid(0.1)</code></td></tr>
+</table>
+
+<div class="note">
+  <strong>为什么用点云而不是随机初始化：</strong>SfM 点云已经提供了场景的稀疏结构（点大致落在物体表面），
+  用它当初始位置，训练起点就接近真实几何。实测对比：<code>points3d.ply</code> 缺失时官方回退用 10 万随机点，
+  PSNR 只有 6.25 dB；补上点云后初始 PSNR 直接到 20.55 dB——点云质量直接决定训练起点。
+</div>
+
+<h2>6. render() 的输入 / 输出</h2>
+<p>训练循环 <code>train.py:111</code> 调用：</p>
+<pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6"><code>render_pkg = render(viewpoint_cam, gaussians, pipe, bg)
+image, viewspace_point_tensor, visibility_filter, radii = (
+    render_pkg["render"], render_pkg["viewspace_points"],
+    render_pkg["visibility_filter"], render_pkg["radii"])</code></pre>
+
+<h3>输入（从 Camera 取）</h3>
+<table>
+  <tr><th>来自 Camera 的字段</th><th>喂给 CUDA 栅格化器干什么</th></tr>
+  <tr><td class="f">world_view_transform</td><td>把高斯中心从世界转到相机坐标</td></tr>
+  <tr><td class="f">full_proj_transform</td><td>相机坐标 → 屏幕 2D（含透视投影）</td></tr>
+  <tr><td class="f">camera_center</td><td>算每个高斯的视角方向（SH 颜色）</td></tr>
+  <tr><td class="f">FoVx / FoVy</td><td>投影矩阵的尺度</td></tr>
+  <tr><td class="f">image_width / height</td><td>渲染分辨率</td></tr>
+</table>
+
+<h3>输出（render_pkg，dict）</h3>
+<table>
+  <tr><th>键</th><th>类型</th><th>含义</th></tr>
+  <tr><td class="f">render</td><td class="t">tensor (3,H,W)</td><td><span class="tag tag-core">核心</span> 渲染出的图像，0~1</td></tr>
+  <tr><td class="f">viewspace_points</td><td class="t">tensor (N,3)</td><td><span class="tag tag-core">核心</span> 屏幕空间点（前两维是 2D 投影坐标，用于密度控制梯度）</td></tr>
+  <tr><td class="f">visibility_filter</td><td class="t">tensor (N,) bool</td><td>哪些高斯在视野内（可见性 mask）</td></tr>
+  <tr><td class="f">radii</td><td class="t">tensor (N,)</td><td>每个高斯的 2D 投影半径（像素），用于剪枝判据</td></tr>
+</table>
+
+<div class="note">
+  <strong>「getitem 吐出来的」一句话总结：</strong>
+  每个训练样本是一个 <code>Camera</code> 对象，核心携带 <span class="hl">GT 图像（original_image）+ 相机外参（world_view_transform）+ 内参（projection_matrix）+ 相机中心（camera_center）</span>。
+  训练时把它和高斯模型一起喂给 <code>render()</code>，吐出来 <span class="hl">渲染图 + 屏幕空间点 + 可见性 mask + 2D 半径</span>，用渲染图和 GT 算 loss。
+</div>
+
+<h2>7. 怎么优化（训练）</h2>
+<p>3DGS 的优化本质是「梯度下降」，但有三处和普通神经网络训练不一样。</p>
+
+<h3>7.1 优化全景：优化什么、目标、方法</h3>
+<p><strong>优化对象</strong>——就是 <code>create_from_pcd</code> 初始化的那 5 组参数：</p>
+<table>
+  <tr><th>参数</th><th>含义</th><th>怎么被优化</th></tr>
+  <tr><td class="f">_xyz</td><td>位置</td><td>移动高斯</td></tr>
+  <tr><td class="f">_features_dc / _rest</td><td>SH 颜色系数</td><td>改颜色</td></tr>
+  <tr><td class="f">_scaling</td><td>尺度</td><td>放大 / 缩小</td></tr>
+  <tr><td class="f">_rotation</td><td>旋转</td><td>转动方向</td></tr>
+  <tr><td class="f">_opacity</td><td>不透明度</td><td>变透明 / 变实</td></tr>
+</table>
+
+<p><strong>优化目标</strong>（<code>train.py:126</code>）：</p>
+<pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6"><code>loss = (1.0 - λ) * L1 + λ * (1.0 - SSIM)     # λ = 0.2</code></pre>
+<p><code>L1</code> 管「颜色值对不对」，<code>D-SSIM</code> 管「纹理结构像不像」。</p>
+<p><strong>优化方法</strong>：标准 Adam 梯度下降，梯度来自<strong>可微渲染的反向传播</strong>——<code>loss.backward()</code> 把「渲染图和 GT 的像素差」一路回传到这 5 组参数。</p>
+
+<h3>7.2 每一轮迭代的 8 步（训练循环主线）</h3>
+<pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.7"><code>for iteration in range(iterations):
+    gaussians.update_learning_rate(iteration)   # ① 调学习率
+    if iteration % 1000 == 0:
+        gaussians.oneupSHdegree()               # ② 升 SH 阶数
+    viewpoint_cam = 随机选一个相机              # ③
+    render_pkg = render(cam, gaussians, ...)    # ④ 前向渲染
+    loss = l1 + dssim                           # ⑤ 算 loss
+    loss.backward()                             # ⑥ 反向传播（梯度到达参数）
+    gaussians.densify_and_prune(...)            # ⑦ 密度控制
+    gaussians.reset_opacity()                   # ⑧ 不透明度重置
+    gaussians.optimizer.step()                  # ⑨ Adam 更新参数</code></pre>
+<p>其中 ①④⑤⑥⑨ 是<strong>普通梯度下降</strong>，②⑦⑧ 是 <strong>3DGS 特有的三个机制</strong>——这才是它和普通训练不一样的地方。</p>
+
+<h3>7.3 三个特有机制</h3>
+
+<h4>机制 1：每参数独立学习率 + 位置学习率衰减</h4>
+<pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.7"><code>{'params': [_xyz],           'lr': position_lr_init * spatial_lr_scale},  # 位置
+{'params': [_features_dc],   'lr': feature_lr},                          # 颜色 DC
+{'params': [_features_rest], 'lr': feature_lr / 20.0},                   # 颜色高阶（慢 20 倍）
+{'params': [_opacity],       'lr': opacity_lr},                          # 不透明度
+{'params': [_scaling],       'lr': scaling_lr},                          # 尺度
+{'params': [_rotation],      'lr': rotation_lr},                         # 旋转</code></pre>
+<p><strong>为什么</strong>：位置、尺度、颜色对「移动一个高斯」的敏感度完全不同，统一学习率会有的震荡、有的不动。且<strong>位置学习率随迭代指数衰减</strong>（<code>update_learning_rate</code>，每轮调用）——训练后期要精修，位置不能大步乱动。</p>
+
+<h4>机制 2：密度控制（每 100 迭代一次）</h4>
+<p>3DGS 最独特的优化——<strong>高斯数量本身也在被优化</strong>：</p>
+<table>
+  <tr><th>操作</th><th>触发条件</th><th>效果</th></tr>
+  <tr><td><strong>clone</strong> 克隆</td><td>梯度大 + 尺度小</td><td>复制一份，补细节</td></tr>
+  <tr><td><strong>split</strong> 分裂</td><td>梯度大 + 尺度大</td><td>一分为二，细化大高斯</td></tr>
+  <tr><td><strong>prune</strong> 剪枝</td><td>不透明度太低 / 投影太大</td><td>删掉没用的大高斯</td></tr>
+</table>
+<p>判断依据是「<strong>屏幕空间位置梯度</strong>」——梯度大说明这个区域重建得不好，需要更多高斯。</p>
+
+<h4>机制 3：SH 度数递增（每 1000 迭代）</h4>
+<pre style="background:#232834;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6"><code>if iteration % 1000 == 0:
+    gaussians.oneupSHdegree()   # active_sh_degree: 0 → 1 → 2 → 3</code></pre>
+<p><strong>为什么</strong>：一开始只用 0 阶（视角无关的漫反射），让位置/尺度先稳定；训练中后期再逐步开放高阶 SH，学视角相关外观。<strong>由简到难</strong>，避免一开始就优化太多自由度导致不稳定。</p>
+
+<h3>7.4 直觉总结</h3>
+<div class="card">
+  <p>把 3DGS 的优化想象成「<strong>用一堆橡皮泥小球拼出一张张照片</strong>」：</p>
+  <ol>
+    <li><strong>前向</strong>：把当前的高斯球投到屏幕上，看看拼出来的图</li>
+    <li><strong>对比</strong>：和真实照片比，算误差（L1 + SSIM）</li>
+    <li><strong>反向</strong>：误差回传，算出每个球该往哪移、变大变小、变什么颜色、变透明还是变实（梯度）</li>
+    <li><strong>更新</strong>：Adam 按各自学习率更新（位置用衰减的小步长精修）</li>
+    <li><strong>增减球</strong>：误差大的地方（梯度大）多捏几个球，没用的球（太透明）扔掉</li>
+  </ol>
+  <p>循环几万次，这堆橡皮泥球就从「稀疏的点云」逐渐变成「能逼真重建整个场景的 3D 高斯场」。</p>
+</div>
+
+</div>
+</body>
+</html>

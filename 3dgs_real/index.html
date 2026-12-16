@@ -1,0 +1,19 @@
+<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>索镇城堡 · 3DGS 实验记录</title>
+<style>body{margin:5% auto;width:92%;max-width:980px;background:#f6f5ef;color:#173846;font:17px/1.8 system-ui}b,small,a{color:#076963}h1{line-height:1.24}section{background:white;padding:3%;margin:28px 0}figure{margin:0;position:relative}img{width:100%;display:block}img+img{position:absolute;inset:0;clip-path:inset(0 50% 0 0)}input{width:100%;accent-color:#076963}summary{cursor:pointer}[hidden]{display:none}</style>
+<small>实拍重建　 /　 2026.12.15</small><h1>从 11 张照片到两个留出视角</h1>
+<ol><li>从 <a href="https://github.com/openMVG/ImageDataset_SceauxCastle/tree/master/images">openMVG 索镇城堡照片</a> 开始。每张 2832 × 2128，摄影 Pierre Moulon，2012。</li>
+<li>提取 SIFT 特征并两两匹配。55 对都有几何内点，每对 79 至 4267 个。</li>
+<li>COLMAP 求解出 11 个位姿和 8748 个稀疏点，平均重投影误差 0.632 像素。</li>
+<li>照片与相机一起去畸变，输出 960 × 708。全部照片参与了位姿求解。</li>
+<li>用 9 张照片优化 7000 步，8748 个初始高斯变为 329928 个。</li>
+<li>读取保存的模型，渲染另外两张照片的视角。两张都没有用于训练损失。</li></ol>
+<h2>两张测试图的平均分</h2><b>PSNR 13.12 dB　 SSIM 0.7428　 LPIPS 0.2755</b><p>PSNR 和 SSIM 越高越好，LPIPS 越低越好。样本只有两张，适合验证流程。默认展示渲染图。若本地有配套实拍图，可拖动滑块比较屋顶轮廓、窗框和画面边缘。</p><section><b>100_7100.JPG</b>　PSNR 8.47 dB　 SSIM 0.6598　 LPIPS 0.3381<p>第一张在轨迹端点。左上角的深色树冠消失，露出了天空和屋顶，地面也有拖影。</p><figure><img src="ours_7000/renders/00000.png"><img hidden data-src="ours_7000/gt/00000.png"></figure><input aria-label="实拍占比" type=range value=50 oninput="this.previousElementSibling.lastElementChild.style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"><a href="ours_7000/gt/00000.png">左侧 · 实拍</a>　<a href="ours_7000/renders/00000.png">渲染原图</a></section><section><b>100_7108.JPG</b>　PSNR 17.77 dB　 SSIM 0.8258　 LPIPS 0.2129<p>第二张位于两个训练视角之间。注意右上角多出来的枝叶。</p><figure><img src="ours_7000/renders/00001.png"><img hidden data-src="ours_7000/gt/00001.png"></figure><input aria-label="实拍占比" type=range value=50 oninput="this.previousElementSibling.lastElementChild.style.clipPath='inset(0 '+(100-this.value)+'% 0 0)'"><a href="ours_7000/gt/00001.png">左侧 · 实拍</a>　<a href="ours_7000/renders/00001.png">渲染原图</a></section><p>训练时抽查的训练视角约 38.30 dB。两张留出图的分数明显更低，模型对新视角的遮挡处理仍有问题。</p><details><summary>最后看代码与原始记录</summary><a href="sceaux.sh">复现脚本</a> · <a href="results.json">平均指标</a> · <a href="per_view.json">逐图指标</a><p>官方仓库中的模型路径为  output/sceaux/point_cloud/iteration_7000/point_cloud.ply。</p></details><script>
+for (const section of document.querySelectorAll('section')) {
+  const gt = section.querySelector('img[data-src]');
+  const slider = section.querySelector('input');
+  const left = section.querySelector('a');
+  slider.hidden = left.hidden = true;
+  gt.onload = () => { gt.hidden = slider.hidden = left.hidden = false; };
+  gt.src = gt.dataset.src;
+}
+</script></html>
